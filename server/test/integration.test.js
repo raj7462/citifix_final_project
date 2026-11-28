@@ -96,7 +96,9 @@ test('full complaint lifecycle with approvals and permissions', { skip }, async 
   assert.equal((await runEscalationCheck()).forwarded, 1);
   assert.equal((await Complaint.findById(id)).emailDelivery, 'not_configured');
 
-  // Resolution needs proof; only the creator verifies; rejection reopens
+  // Resolution needs ownership and proof; only the creator verifies; rejection reopens
+  const accept = () => api.post(`/api/complaints/${id}/accept`).set(bearer(ngo.token));
+  assert.equal((await accept()).status, 200);
   const resolve = () => api.post(`/api/complaints/${id}/resolution`).set(bearer(ngo.token));
   assert.equal((await resolve().field('notes', 'done')).status, 400);
   assert.equal((await resolve().attach('photo', PNG, 'b.png')).status, 200);
@@ -104,6 +106,7 @@ test('full complaint lifecycle with approvals and permissions', { skip }, async 
   assert.equal((await verify(other.token, { accepted: true })).status, 403);
   assert.equal((await verify(citizen.token, { accepted: false, feedback: 'no' })).status, 400);
   assert.equal((await verify(citizen.token, { accepted: false, feedback: 'The problem still exists' })).body.complaint.status, 'reopened');
+  assert.equal((await accept()).status, 200); // the rejection released the earlier claim
   assert.equal((await resolve().attach('photo', PNG, 'c.png')).status, 200);
   assert.equal((await api.put(`/api/complaints/${id}/resolution-vote`).set(bearer(other.token)).send({ works: true })).body.complaint.votes.works, 1);
   const closed = await verify(citizen.token, { accepted: true, ratingStars: 5, feedback: 'Great' });

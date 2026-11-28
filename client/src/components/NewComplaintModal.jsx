@@ -6,6 +6,19 @@ import { putQueued, newId } from '../services/offlineStore';
 import { compressImage } from '../services/images';
 import { useAuth } from '../context/AuthContext';
 import LocationPickerMap, { reverseGeocodeCoords } from './dashboard/LocationPickerMap';
+import { getUiState } from './dashboard/dashboardUtils';
+
+const STEP_MS = 550; // each checklist line stays long enough to read
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const words = (text) => new Set(String(text).toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || []);
+
+/** How much of the typed title also appears in an existing complaint's title (0-100). */
+const titleOverlap = (typed, other) => {
+  const a = words(typed);
+  const b = words(other);
+  if (!a.size) return 0;
+  return Math.round(([...a].filter((w) => b.has(w)).length / a.size) * 100);
+};
 
 export default function NewComplaintModal({ open, onClose, defaultLocality, onCreated, onJoinSimilar, onQueued }) {
   const { user } = useAuth();
@@ -20,6 +33,13 @@ export default function NewComplaintModal({ open, onClose, defaultLocality, onCr
   const [gpsStatus, setGpsStatus] = useState('');
   const [photos, setPhotos] = useState([]); // [{ blob, name, url }]
   const [similarList, setSimilarList] = useState([]);
+  // 'form' → 'checking' → 'review'
+  const [phase, setPhase] = useState('form');
+  const [progress, setProgress] = useState(0);
+  const [compared, setCompared] = useState(null);
+  const [choice, setChoice] = useState('');
+  const [checkFailed, setCheckFailed] = useState(false);
+  const run = useRef(0);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -40,22 +60,16 @@ export default function NewComplaintModal({ open, onClose, defaultLocality, onCr
     setPhotos([]);
     setSimilarList([]);
     setError('');
+    setPhase('form');
     requestId.current = newId();
   };
 
-  // Live duplicate check while citizen types
+  // Closing the window stops a check in progress; the typed report is kept.
   useEffect(() => {
-    if (!open || !navigator.onLine) return;
-    const timer = setTimeout(() => {
-      api
-        .get('/complaints/similar', {
-          params: { locality, category, q: title },
-        })
-        .then((res) => setSimilarList(res.data.similar || []))
-        .catch(() => setSimilarList([]));
-    }, 350);
-    return () => clearTimeout(timer);
-  }, [open, locality, category, title]);
+    if (open) return;
+    run.current += 1;
+    setPhase((p) => (p === 'checking' ? 'form' : p));
+  }, [open]);
 
   if (!open) return null;
 
@@ -109,13 +123,46 @@ export default function NewComplaintModal({ open, onClose, defaultLocality, onCr
     setPhotos(photos.filter((_, i) => i !== index));
   };
 
-  const handleSubmit = async (e) => {
+  const handleCheck = async (e) => {
     e.preventDefault();
     if (!title.trim() || !description.trim() || !locality.trim()) {
       setError('Please enter a title, locality, and description.');
       return;
     }
+    setError('');
+    // Offline reports cannot be compared, so they go straight to the queue.
+    if (!navigator.onLine) {
+      await submitNew();
+      return;
+    }
+    const mine = (run.current += 1);
+    setPhase('checking');
+    setProgress(0);
+    setCompared(null);
+    setChoice('');
+    setCheckFailed(false);
+    const request = api
+      .get('/complaints/similar', { params: { locality: locality.trim(), category, q: title.trim() } })
+      .then((res) => res.data)
+      .catch(() => null);
+    await pause(STEP_MS);
+    if (mine !== run.current) return;
+    setProgress(1);
+    const [data] = await Promise.all([request, pause(STEP_MS)]);
+    if (mine !== run.current) return;
+    setCompared(data?.compared ?? null);
+    setProgress(2);
+    await pause(STEP_MS);
+    if (mine !== run.current) return;
+    setProgress(3);
+    await pause(250);
+    if (mine !== run.current) return;
+    setSimilarList(data?.similar || []);
+    setCheckFailed(!data);
+    setPhase('review');
+  };
 
+  const submitNew = async () => {
     setError('');
     setSubmitting(true);
 
@@ -166,22 +213,107 @@ export default function NewComplaintModal({ open, onClose, defaultLocality, onCr
   };
 
   const routedDept = DEPARTMENT_BY_CATEGORY[category] || 'Municipal Corporation of Delhi (MCD)';
+  const area = locality.trim();
+  const checklist = [
+    'Reading your report',
+    compared === null ? `Comparing with complaints in ${area}` : `Comparing with ${compared} complaint${compared === 1 ? '' : 's'} in ${area}`,
+    'Looking for similar reports',
+  ];
 
   return (
-    <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal-card" style={{ maxWidth: '680px' }} role="dialog" aria-modal="true" aria-labelledby="newCompTitle">
-        <div className="modal-head">
-          <h2 id="newCompTitle" style={{ fontSize: '23px' }}>
-            Report a Civic Problem
-          </h2>
-          <button className="icon-btn" type="button" onClick={onClose} aria-label="Close">
+    <div className="scrim" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="cf-modal reg-modal" role="dialog" aria-modal="true" aria-labelledby="newCompTitle">
+        <div className="reg-head">
+          <div>
+            <h2 id="newCompTitle">Register a complaint</h2>
+            <p>{phase === 'review' ? 'Step 2 of 2 · Check for similar reports' : 'Step 1 of 2 · Describe the issue'}</p>
+          </div>
+          <button className="x-btn" type="button" onClick={onClose} aria-label="Close">
             &times;
           </button>
         </div>
 
-        <div className="modal-body">
-          {error && <div className="err">{error}</div>}
+        <div className="pm-b">
+          {error && <div className="err" role="alert">{error}</div>}
 
+          {phase === 'checking' && (
+            <ul className="check-list step-pane" aria-live="polite">
+              {checklist.map((label, i) => (
+                <li key={i} className={i < progress ? 'done' : ''}>
+                  <i aria-hidden="true">{i < progress ? '✓' : ''}</i>
+                  {label}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {phase === 'review' && (
+            <div className="step-pane review">
+              <div>
+                <h3>
+                  {checkFailed
+                    ? 'We could not check for similar reports'
+                    : similarList.length
+                    ? `We found ${similarList.length} similar complaint${similarList.length === 1 ? '' : 's'} in ${area}`
+                    : `No similar complaints found in ${area}`}
+                </h3>
+                <p className="hint">
+                  {similarList.length
+                    ? 'Add your report to an existing complaint so the department sees one stronger case instead of duplicates.'
+                    : 'You can submit this as a new complaint.'}
+                </p>
+              </div>
+              <div role="radiogroup" aria-label="Similar complaints" className="match-list">
+                {similarList.map((sim) => {
+                  const match = titleOverlap(title, sim.title);
+                  const ui = getUiState(sim);
+                  const accounts = sim.supporterCount || 1;
+                  return (
+                    <label key={sim._id} className={`match ${choice === sim._id ? 'on' : ''}`}>
+                      <input type="radio" name="similar" checked={choice === sim._id} onChange={() => setChoice(sim._id)} />
+                      <span>
+                        <strong>{sim.title}</strong>
+                        <small>{sim.category} · {accounts} resident account{accounts === 1 ? '' : 's'}</small>
+                        <span className="match-bar" title={`${match}% of your title words match`}><i style={{ width: `${Math.max(match, 8)}%` }} /></span>
+                        <span className="ctags">
+                          <span className="match-flag">{match >= 70 ? 'Likely the same' : 'Possibly related'}</span>
+                          <span className={`badge ${ui.badgeClass}`}>{ui.label}</span>
+                        </span>
+                      </span>
+                    </label>
+                  );
+                })}
+                <label className={`match ${choice === '' ? 'on' : ''}`}>
+                  <input type="radio" name="similar" checked={choice === ''} onChange={() => setChoice('')} />
+                  <span>
+                    <strong>{similarList.length ? 'None of these, submit as a new complaint' : 'Submit as a new complaint'}</strong>
+                    <small>Routed to {routedDept}</small>
+                  </span>
+                </label>
+              </div>
+              <div className="reg-acts">
+                <button type="button" className="btn" onClick={() => setPhase('form')} disabled={submitting}>
+                  Back
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={submitting}
+                  onClick={() => {
+                    if (!choice) return submitNew();
+                    resetForm();
+                    onClose();
+                    return onJoinSimilar(choice);
+                  }}
+                >
+                  {submitting ? 'Submitting…' : choice ? 'Add to this complaint' : 'Submit as new complaint'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {phase === 'form' && (
+            <>
           <div className="ok-box" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
             <span>
               Auto-routed to: <strong>{routedDept}</strong>
@@ -189,15 +321,15 @@ export default function NewComplaintModal({ open, onClose, defaultLocality, onCr
             <span className="tag o">Timestamped · {new Date().toLocaleDateString()}</span>
           </div>
 
-          <form onSubmit={handleSubmit} style={{ display: 'grid', gap: '14px' }}>
+          <form onSubmit={handleCheck} className="step-pane" style={{ display: 'grid', gap: '14px' }}>
             <div className="field">
               <label htmlFor="c-photo">1. Click or upload evidence photos (up to 4)</label>
               <div className="photo-picks">
-                <label className="btn ghost sm">
+                <label className="btn small">
                   Take photo
                   <input type="file" accept="image/*" capture="environment" onChange={addPhotos} hidden />
                 </label>
-                <label className="btn ghost sm">
+                <label className="btn small">
                   From gallery
                   <input id="c-photo" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple onChange={addPhotos} hidden />
                 </label>
@@ -236,7 +368,7 @@ export default function NewComplaintModal({ open, onClose, defaultLocality, onCr
                   onChange={(e) => setLocality(e.target.value)}
                   placeholder="Enter locality"
                 />
-                <button type="button" className="btn ghost sm" onClick={detectLocation}>
+                <button type="button" className="btn small" onClick={detectLocation}>
                   Use Live GPS
                 </button>
               </div>
@@ -271,56 +403,6 @@ export default function NewComplaintModal({ open, onClose, defaultLocality, onCr
               />
             </div>
 
-            {/* Live Duplicate Check Panel */}
-            {similarList.length > 0 && (
-              <div
-                style={{
-                  background: 'var(--orange-soft)',
-                  border: '1px solid rgba(196,98,45,0.4)',
-                  borderRadius: '14px',
-                  padding: '12px',
-                  display: 'grid',
-                  gap: '8px',
-                }}
-              >
-                <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--orange-deep)' }}>
-                  Similar open complaints in {locality} — add to an existing thread instead of duplicating:
-                </div>
-                {similarList.map((sim) => (
-                  <div
-                    key={sim._id}
-                    style={{
-                      background: '#fff',
-                      padding: '8px 10px',
-                      borderRadius: '10px',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: '10px',
-                      fontSize: '14px',
-                    }}
-                  >
-                    <div>
-                      <strong>{sim.title}</strong>
-                      <div style={{ fontSize: '12px', color: 'var(--muted)' }}>
-                        {sim.supporterCount || 1} supporter(s) · Status: {sim.status}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn green sm"
-                      onClick={() => {
-                        onClose();
-                        onJoinSimilar(sim._id);
-                      }}
-                    >
-                      Add to thread
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-
             <div className="field">
               <label htmlFor="c-landmark">Exact street / nearest landmark (auto-filled from pin or edit)</label>
               <input
@@ -354,14 +436,16 @@ export default function NewComplaintModal({ open, onClose, defaultLocality, onCr
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-              <button type="button" className="btn ghost" onClick={onClose}>
+              <button type="button" className="btn" onClick={onClose}>
                 Cancel
               </button>
-              <button type="submit" className="btn" disabled={submitting}>
-                {submitting ? 'Submitting...' : !navigator.onLine ? 'Save to Offline Queue' : 'Submit Complaint'}
+              <button type="submit" className="btn primary" disabled={submitting}>
+                {submitting ? 'Submitting…' : !navigator.onLine ? 'Save to Offline Queue' : 'Check for similar reports'}
               </button>
             </div>
           </form>
+            </>
+          )}
         </div>
       </div>
     </div>

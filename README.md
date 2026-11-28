@@ -16,11 +16,14 @@ Built by **team: localhost:005** — Yogendra Prasad, Aanchal Hooda, Raj Raushan
 
 - Photo-first reporting (up to 4 photos), GPS stamp, duplicate check and shared complaint threads
 - Automatic department routing, resolution timers, escalation and higher-authority forwarding
+- One owner per complaint (authority or volunteer / NGO / brand), accepted atomically; only the owner submits the resolution
+- Complaint thread and append-only history on every complaint
+- Privacy policy page (`/privacy`)
 - Citizen verification of fixes (accept or reject with feedback and rating), community "worked / not fixed" votes
 - Roles: citizen, authority, volunteer / NGO / brand, administrator
 - Admin console (`/admin`): dedicated Admin Login, overview, registration approvals, account search with suspend / restore, portal issue reports
-- Locality broadcasts (create, edit, delete, pin), notifications, bookmarks, CSV export, print view
-- Statistics, daily trend, leaderboard, top resolvers, department figures, service-area map
+- Locality broadcasts limited to the authority's area, targeted deadline and rejection alerts, automatic refresh, bookmarks, CSV export, print view
+- Server-calculated locality, area and responder statistics, leaderboard, top resolvers, service-area map
 - Email OTP verification, password reset and password change
 - PWA: installable, offline app shell, saved complaints readable offline, offline report queue with photos
 
@@ -117,6 +120,21 @@ Escalation, forwarding and the 24-hour auto-close run inside the API process. A 
 curl -X POST https://<service>.onrender.com/api/jobs/run -H "x-cron-secret: <CRON_SECRET>"
 ```
 
+## Complaint lifecycle
+
+| Step | Rule |
+| :--- | :--- |
+| Registration | A 72-hour resolution timer starts. Accepting does not reset or stop it |
+| Acceptance | One authority (own department and area) or one volunteer / NGO / brand |
+| Timer expiry | Moves to the Escalation Box, the claim ends, and a 72-hour timer starts |
+| Resolution submitted | The complainant has 24 hours to accept or reject; otherwise it closes automatically |
+| Rejection | Goes straight to the Escalation Box with a new 72-hour timer |
+| Escalation timer expiry | Forwarded and emailed to the higher authority (once) |
+
+Authorities are alerted 10, 8, 4 and 2 hours before a deadline, on rejection, and on new messages for accepted complaints. An authority's area is its demarcated boundary, or its primary locality when none is drawn.
+
+`HIGHER_AUTHORITY_SLA_HOURS` sets the Escalation Box timer. It must be `72` (or unset) outside demonstrations; a value such as `0.01` forwards complaints after 36 seconds.
+
 ## Environment variables
 
 See `server/.env.example` and `client/.env.example` for the full list. Everything prefixed `VITE_` is public in the built app, so never put a secret there. Keep `DEMO_MODE=false` in production.
@@ -147,6 +165,7 @@ Run this on the live site before announcing it:
 - [ ] Authority registers; admin opens the document and approves
 - [ ] Authority accepts, uploads the after photo; citizen verifies
 - [ ] Rejected fix and escalation reach the volunteer view; forwarding email arrives
+- [ ] Two responders accepting the same complaint: only one succeeds
 - [ ] Broadcast create, edit and delete
 - [ ] Install the app on a phone; report offline, reconnect, confirm one complaint appears
 - [ ] No CORS errors in the browser console; refresh on `/dashboard` works
@@ -159,9 +178,10 @@ All paths start with `/api`.
 | :--- | :--- |
 | Auth | `POST /auth/register`, `/verify-otp`, `/resend-otp`, `/login`, `/forgot-password`, `/reset-password`; `GET /auth/me`; `PATCH /auth/locality`, `/auth/password` |
 | Profile | `PATCH /users/me`, `/users/me/preferences`; `PUT /users/me/bookmarks/:id`, `/users/me/service-area`; `POST /users/me/notifications/read` |
-| Complaints | `GET /complaints`, `/complaints/similar`, `/complaints/:id`; `POST /complaints`; `PATCH /:id/support`, `/:id/decision`, `/:id/verify`; `POST /:id/thread`, `/:id/resolution`, `/:id/escalate`, `/:id/forward-higher`; `PUT /:id/resolution-vote` |
+| Complaints | `GET /complaints`, `/complaints/similar`, `/complaints/:id`; `POST /complaints`; `PATCH /:id/support`, `/:id/decision`, `/:id/verify`; `POST /:id/accept`, `/:id/thread`, `/:id/resolution`, `/:id/escalate`, `/:id/forward-higher`; `PUT /:id/resolution-vote` |
 | Broadcasts | `GET`, `POST /broadcasts`; `PUT`, `DELETE /broadcasts/:id` |
-| Analytics | `GET /analytics/stats`, `/leaderboard`, `/partners`, `/resolvers`, `/departments` |
+| Live updates | `GET /sync`, `/notifications` |
+| Analytics | `GET /analytics/dashboard?locality=`, `/analytics/stats`, `/leaderboard`, `/partners`, `/resolvers`, `/departments` |
 | Portal reports | `POST /portal-issues` |
 | Admin | `POST /auth/admin/login`; `GET /admin/overview`, `/admin/accounts`; `PATCH /admin/accounts/:id`; `/admin/applications`, `/admin/portal-issues` |
 | Operations | `GET /health`, `POST /jobs/run` |

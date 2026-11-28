@@ -32,6 +32,7 @@ const broadcastSchema = new mongoose.Schema(
       maxlength: 1000,
     },
     pinned: { type: Boolean, default: false },
+    postedByName: { type: String, default: '' },
     postedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

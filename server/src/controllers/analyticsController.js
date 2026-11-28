@@ -2,6 +2,42 @@ import Complaint from '../models/Complaint.js';
 import User from '../models/User.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import { getRoutingTable } from '../utils/routingEngine.js';
+import { areaStats, personalStats } from '../utils/stats.js';
+import { inArea, permittedLocalities, matchPermittedLocality } from '../utils/area.js';
+import { ApiError, str, exactInsensitive } from '../utils/validate.js';
+
+const STAT_FIELDS = 'title category locality landmark coordinates routedDepartment status isEscalated forwardedToHigherAuthority higherAuthorityDeadline owner audit.type audit.actor audit.actorName audit.actorKind audit.at resolutions resolvedBy resolvedByType resolvedByName afterPhotos.uploadedAt rating autoClosed verifiedAt createdAt updatedAt';
+
+// GET /api/analytics/dashboard?locality=  — statistics for the signed-in user's dashboard
+export const getDashboardStats = asyncHandler(async (req, res) => {
+  const { user } = req;
+  const wanted = str(req.query.locality, { max: 80 });
+  const locality = wanted === 'All' ? '' : wanted;
+  const find = (query) => Complaint.find(query).select(STAT_FIELDS).lean();
+
+  if (user.role === 'volunteer') {
+    const complaints = await find({
+      $or: [{ isEscalated: true }, { 'owner.user': user._id }, { 'resolutions.by': user._id }, { resolvedBy: user._id }, { 'audit.actor': user._id }],
+    });
+    return res.json({ success: true, scope: { type: 'personal' }, stats: personalStats(complaints, user) });
+  }
+
+  let complaints;
+  let scope;
+  if (user.role === 'authority') {
+    if (locality && !matchPermittedLocality(user, locality)) throw new ApiError(403, 'That locality is outside your assigned area.');
+    complaints = (await find(locality ? { locality: exactInsensitive(locality) } : {})).filter((c) => inArea(user, c));
+    scope = {
+      type: 'area',
+      label: locality || (user.serviceArea?.length >= 3 ? 'Your demarcated area' : user.primaryLocality),
+      localities: permittedLocalities(user),
+    };
+  } else {
+    complaints = await find(locality ? { locality: exactInsensitive(locality) } : {});
+    scope = { type: locality ? 'locality' : 'city', label: locality || 'City-wide' };
+  }
+  res.json({ success: true, scope, stats: areaStats(complaints, user) });
+});
 
 // GET /api/analytics/stats
 export const getStats = asyncHandler(async (_req, res) => {

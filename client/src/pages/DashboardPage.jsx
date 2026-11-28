@@ -7,8 +7,10 @@ import { DATA_SYNCED_EVENT } from '../hooks/usePWA';
 import ServiceAreaMap from '../components/dashboard/ServiceAreaMap';
 import { ADMIN_NAV, ADMIN_WORKSPACE_VIEWS, adminPagePath } from '../components/admin/adminNav';
 import useAdminOverview from '../components/admin/useAdminOverview';
-import { DailyTrend, TopResolvers, RatingBreakdown, PasswordForm, PhoneForm } from '../components/dashboard/InsightPanels';
+import { TopResolvers, RatingBreakdown, PasswordForm, PhoneForm } from '../components/dashboard/InsightPanels';
 import { AUTHORITIES, LOCALITIES, LOCALITY_CENTERS } from '../constants/civicData';
+import { Link } from 'react-router-dom';
+import { LocalityStats, AreaStats, VolunteerStats, StatusTotals } from '../components/dashboard/Statistics';
 import NewComplaintModal from '../components/NewComplaintModal';
 import ComplaintDetailModal from '../components/dashboard/ComplaintDetailModal';
 import DashIcon from '../components/dashboard/DashboardIcons';
@@ -23,18 +25,54 @@ import {
   isCreatorOf,
   isParticipantOf,
   distanceKm,
-  insidePolygon,
+  inAuthorityArea,
+  canAccept,
+  ownerLine,
+  matchesFilter,
+  milestones,
+  resolutionCategory,
+  RESOLUTION_CATEGORIES,
+  isOwner,
+  idOf,
 } from '../components/dashboard/dashboardUtils';
 import '../styles/dashboard.css';
+
+const DESK_FILTERS = [['all', 'All'], ['open', 'Open'], ['in_progress', 'In Progress'], ['resolved', 'Resolved'], ['fully_resolved', 'Fully Resolved']];
+const BOARD_FILTERS = [
+  ['all', 'All'], ['open', 'Open'], ['in_progress', 'In Progress'], ['resolved', 'Resolved'], ['rejected', 'Rejected'],
+  ['urgent_higher', 'Urgent Higher Authority'], ['fully_resolved', 'Fully Resolved'],
+];
+const BOX_FILTERS = [
+  ['all', 'All'], ['pending', 'Pending'], ['rejected', 'Rejected Resolution'], ['urgent', 'Urgent'],
+  ['authority_accepted', 'Authority Accepted'], ['volunteer_accepted', 'Volunteer Accepted'], ['urgent_higher', 'Urgent Higher Authority'],
+];
+const SYNC_MS = 10000;
+const FULL_REFRESH_MS = 120000;
+
+function FilterRow({ options, value, onChange, wrap = false }) {
+  return (
+    <div className={`seg ${wrap ? 'wrap' : ''}`}>
+      {options.map(([key, label]) => (
+        <button key={key} type="button" aria-pressed={value === key} onClick={() => onChange(key)}>
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 const FAQ_ITEMS = [
   [
     'What are the time limits?',
-    'Each complaint runs a resolution SLA timer upon registration. If unresolved in time, it escalates to the Escalation Box and opens to verified Volunteers, NGOs, and Brands. Once a resolution is submitted with photo proof, the complainant has 24 hours to verify it.',
+    'A resolution is due within 72 hours of registration; accepting a complaint does not reset this. Otherwise it moves to the Escalation Box for a further 72 hours, then is forwarded to the higher authority. After a resolution is submitted, the complainant has 24 hours to accept or reject it, or it closes automatically.',
+  ],
+  [
+    'Who can submit a resolution?',
+    'Only the one authority or volunteer who accepted the complaint. A claim ends if the complaint moves to the Escalation Box, where it can be accepted again.',
   ],
   [
     'Who can accept or reject a resolution?',
-    'Only the resident who filed the complaint can accept or reject the submitted fix. A rejection requires a written reason and escalates the complaint to High Priority.',
+    'Only the resident who filed the complaint. A rejection requires a written reason and moves the complaint straight to the Escalation Box at High Priority.',
   ],
   [
     'How does duplicate checking work?',
@@ -66,6 +104,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
   const wasAdmin = useRef(isAdmin);
   if (user) wasAdmin.current = isAdmin;
   const [navHistory, setNavHistory] = useState([]);
+  const lastOpened = useRef(null);
   const [navOpen, setNavOpen] = useState(true);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [profMenuOpen, setProfMenuOpen] = useState(false);
@@ -76,11 +115,16 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
   const [myFilter, setMyFilter] = useState('all');
   const [bcFilter, setBcFilter] = useState('all');
   const [bmFilter, setBmFilter] = useState('all');
-  const [statTab, setStatTab] = useState('summary');
+  const [resTab, setResTab] = useState('accepted');
+  const [serverAlerts, setServerAlerts] = useState([]);
+  const [stats, setStats] = useState(null);
+  const [homeStats, setHomeStats] = useState(null);
+  const [clockOffset, setClockOffset] = useState(0);
+  const [focusSection, setFocusSection] = useState('');
   const [searchQ, setSearchQ] = useState('');
   const [escSearchQ, setEscSearchQ] = useState('');
   const [mySearchQ, setMySearchQ] = useState('');
-  const [sortBy, setSortBy] = useState('votes');
+  const [sortBy, setSortBy] = useState('affected');
 
   const [activeComplaintId, setActiveComplaintId] = useState(null);
   const [activeBroadcast, setActiveBroadcast] = useState(null);
@@ -96,11 +140,11 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
   const [pageCount, setPageCount] = useState(1);
   const [editingBroadcast, setEditingBroadcast] = useState(null);
   const [bcPinned, setBcPinned] = useState(false);
-  const [areaOnly, setAreaOnly] = useState(false);
   const [savedAt, setSavedAt] = useState('');
   const [busyArea, setBusyArea] = useState(false);
 
-  const [bcLocality, setBcLocality] = useState('Rohini');
+  const [bcLocality, setBcLocality] = useState('');
+  const [bcManual, setBcManual] = useState(false);
   const [bcType, setBcType] = useState('Alert');
   const [bcTitle, setBcTitle] = useState('');
   const [bcMessage, setBcMessage] = useState('');
@@ -118,42 +162,53 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
   const readNotifs = useMemo(() => new Set(user?.readNotifications || []), [user?.readNotifications]);
 
   useEffect(() => {
-    if (userId) setBcLocality(user.primaryLocality || 'Rohini');
-  }, [userId]);
-
-  useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
 
+  const loadSeq = useRef(0);
+  const role = user?.role || 'citizen';
+
   const loadWorkspace = useCallback(async () => {
     if (!userId) return;
+    const seq = (loadSeq.current += 1);
+    const responder = role === 'authority' || role === 'volunteer';
+    // Authorities list their assigned area; responders also always get complaints they hold or resolved.
+    const listParams = { limit: 100, ...(role === 'authority' ? { area: true } : {}) };
     try {
-      const [first, bcRes, lbRes, rsRes, dpRes] = await Promise.all([
-        api.get('/complaints', { params: { limit: 100 } }),
+      const [first, bcRes, lbRes, rsRes, dpRes, mineRes, alertRes] = await Promise.all([
+        api.get('/complaints', { params: listParams }),
         api.get('/broadcasts'),
         api.get('/analytics/leaderboard'),
         api.get('/analytics/resolvers'),
         api.get('/analytics/departments'),
+        responder ? api.get('/complaints', { params: { mine: true, limit: 200 } }) : null,
+        api.get('/notifications'),
       ]);
       const more = await Promise.all(
         Array.from({ length: Math.min(pageCount, first.data.pages || 1) - 1 }, (_, i) =>
-          api.get('/complaints', { params: { limit: 100, page: i + 2 } })
+          api.get('/complaints', { params: { ...listParams, page: i + 2 } })
         )
       );
+      const listed = [first, ...more].flatMap((r) => r.data.complaints || []);
+      const seen = new Set(listed.map((c) => c._id));
       const data = {
-        complaints: [first, ...more].flatMap((r) => r.data.complaints || []),
+        complaints: [...listed, ...(mineRes?.data.complaints || []).filter((c) => !seen.has(c._id))],
         total: first.data.total || 0,
+        listed: listed.length,
         broadcasts: bcRes.data.broadcasts || [],
         leaderboard: lbRes.data.leaderboard || [],
         resolvers: rsRes.data.resolvers || [],
         departments: dpRes.data.departments || [],
+        alerts: alertRes.data.notifications || [],
         savedAt: new Date().toISOString(),
       };
+      if (seq !== loadSeq.current) return; // a newer refresh is already on its way
       applyData(data);
       setSavedAt('');
       saveSnapshot(userId, data);
     } catch (err) {
+      if (seq !== loadSeq.current) return;
       // Offline or server unavailable: show the last copy saved on this device.
       const cached = await loadSnapshot(userId);
       if (cached) {
@@ -168,40 +223,88 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
 
     function applyData(data) {
       setComplaints(data.complaints);
-      setTotalAvailable(data.total);
+      setTotalAvailable(Math.max(0, data.total - (data.listed ?? data.complaints.length)));
       setBroadcasts(data.broadcasts);
       setLeaderboard(data.leaderboard);
       setResolvers(data.resolvers);
       setDepartments(data.departments);
+      setServerAlerts(data.alerts || []);
     }
-  }, [userId, pageCount, showToast]);
+  }, [userId, role, pageCount, showToast]);
+
+  const loadStats = useCallback(async () => {
+    if (!userId) return;
+    const scope = role === 'volunteer' ? {} : { locality: localityScope };
+    // The citizen statistics page covers their own locality unless another one is selected.
+    if (role === 'citizen' && localityScope === 'All') scope.locality = user.primaryLocality;
+    try {
+      const res = await api.get('/analytics/dashboard', { params: scope });
+      setStats({ ...res.data.stats, scope: res.data.scope });
+      if (role === 'authority') {
+        setHomeStats({ ...res.data.stats, scope: res.data.scope });
+      }
+    } catch {
+      // The next refresh retries; previously loaded figures stay on screen.
+    }
+  }, [userId, role, localityScope, user?.primaryLocality, user?.serviceArea]);
 
   useEffect(() => {
     loadWorkspace();
-    const refresh = () => {
-      if (document.visibilityState === 'visible') {
-        loadWorkspace();
-        refreshUser().catch(() => {});
+  }, [loadWorkspace]);
+
+  useEffect(() => {
+    setStats(null);
+  }, [localityScope]);
+
+  useEffect(() => {
+    loadStats();
+  }, [loadStats]);
+
+  // Automatic refresh: poll a small change stamp and reload data only when something changed.
+  useEffect(() => {
+    if (!userId) return undefined;
+    let version = null;
+    let lastFull = Date.now();
+    let stopped = false;
+    const reload = () => {
+      lastFull = Date.now();
+      loadWorkspace();
+      loadStats();
+      refreshUser().catch(() => {});
+    };
+    const check = async () => {
+      if (stopped || document.visibilityState !== 'visible') return;
+      try {
+        const sent = Date.now();
+        const res = await api.get('/sync');
+        setClockOffset(res.data.serverTime - (sent + Date.now()) / 2);
+        const changed = version !== null && res.data.version !== version;
+        version = res.data.version;
+        if (changed || Date.now() - lastFull >= FULL_REFRESH_MS) reload();
+      } catch {
+        // Offline or server waking up; try again on the next tick.
       }
     };
-    const timer = setInterval(refresh, 60000);
-    window.addEventListener(DATA_SYNCED_EVENT, loadWorkspace);
-    window.addEventListener('online', refresh);
-    document.addEventListener('visibilitychange', refresh);
+    check();
+    const timer = setInterval(check, SYNC_MS);
+    window.addEventListener(DATA_SYNCED_EVENT, reload);
+    window.addEventListener('online', reload);
+    document.addEventListener('visibilitychange', check);
     return () => {
+      stopped = true;
       clearInterval(timer);
-      window.removeEventListener(DATA_SYNCED_EVENT, loadWorkspace);
-      window.removeEventListener('online', refresh);
-      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener(DATA_SYNCED_EVENT, reload);
+      window.removeEventListener('online', reload);
+      document.removeEventListener('visibilitychange', check);
     };
-  }, [loadWorkspace, refreshUser]);
+  }, [userId, loadWorkspace, loadStats, refreshUser]);
 
   // Pop-up when a complaint moves to the Escalation Box (authority preference).
   const seenEscalations = useRef(null);
   useEffect(() => {
     if (loadingData || user?.role !== 'authority') return;
     const current = complaints.filter(
-      (c) => c.isEscalated && c.status !== 'verified' && c.routedDepartment === user.authorityDepartment
+      (c) => c.isEscalated && c.status !== 'verified' && c.routedDepartment === user.authorityDepartment && inAuthorityArea(c, user)
     );
     if (seenEscalations.current && prefs.escalationAlerts !== false) {
       const fresh = current.filter((c) => !seenEscalations.current.has(c._id));
@@ -210,7 +313,6 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
     seenEscalations.current = new Set(current.map((c) => c._id));
   }, [complaints, loadingData]);
 
-  const role = user?.role || 'citizen';
   const approved = !['pending', 'rejected'].includes(user?.approvalStatus);
   const displayName =
     role === 'admin'
@@ -283,8 +385,8 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
   };
 
   const notifications = useMemo(
-    () => (user ? buildNotifications(complaints, user) : []),
-    [complaints, user]
+    () => (user ? buildNotifications(complaints, user, serverAlerts) : []),
+    [complaints, user, serverAlerts]
   );
 
   const unreadNotifCount = useMemo(
@@ -330,16 +432,15 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
     }
   };
 
-  const scopedComplaints = useMemo(() => {
-    const area = user?.serviceArea || [];
-    return complaints.filter((c) => {
-      if (localityScope !== 'All' && String(c.locality || '').toLowerCase() !== localityScope.toLowerCase()) return false;
-      if (areaOnly && area.length >= 3) {
-        return c.coordinates?.lat != null && insidePolygon(c.coordinates, area);
-      }
-      return true;
-    });
-  }, [complaints, localityScope, areaOnly, user?.serviceArea]);
+  const scopedComplaints = useMemo(
+    () =>
+      complaints.filter((c) => {
+        // Complaints fetched only because the authority once held them stay out of area views.
+        if (role === 'authority' && !inAuthorityArea(c, user)) return false;
+        return localityScope === 'All' || String(c.locality || '').toLowerCase() === localityScope.toLowerCase();
+      }),
+    [complaints, localityScope, role, user]
+  );
 
   const escalatedComplaints = useMemo(
     () => scopedComplaints.filter((c) => c.isEscalated && c.status !== 'verified'),
@@ -351,16 +452,23 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
     [scopedComplaints]
   );
 
+  // Resolution Dashboard category per complaint for authorities and volunteers.
+  const categories = useMemo(() => {
+    const map = new Map();
+    if (role === 'authority' || role === 'volunteer') {
+      complaints.forEach((c) => {
+        const key = resolutionCategory(c, user);
+        if (key) map.set(c._id, key);
+      });
+    }
+    return map;
+  }, [complaints, user, role]);
+
   const myComplaints = useMemo(() => {
     if (!user) return [];
     if (role === 'citizen') return complaints.filter((c) => isParticipantOf(c, user));
-    if (role === 'authority') {
-      return complaints.filter(
-        (c) => c.resolvedByType === 'authority' && c.routedDepartment === user.authorityDepartment
-      );
-    }
-    return complaints.filter((c) => isParticipantOf(c, user) || String(c.resolvedBy || '') === user.id);
-  }, [complaints, user, role]);
+    return complaints.filter((c) => categories.has(c._id));
+  }, [complaints, user, role, categories]);
 
   const ownerPendingReviews = useMemo(
     () =>
@@ -369,16 +477,6 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
         : 0,
     [complaints, role, user]
   );
-
-  const statSource = role === 'volunteer' ? myComplaints : scopedComplaints;
-
-  const categoryCounts = useMemo(() => {
-    const map = {};
-    statSource.forEach((c) => {
-      map[c.category] = (map[c.category] || 0) + 1;
-    });
-    return Object.entries(map).sort((a, b) => b[1] - a[1]);
-  }, [statSource]);
 
   useEffect(() => {
     const onKey = (e) => {
@@ -406,11 +504,16 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
     return <Navigate to="/admin" replace />;
   }
 
-  const activeComplaint = complaints.find((c) => c._id === activeComplaintId) || null;
+  // Keep the open complaint (and anything typed into it) even if a refresh drops it from the list.
+  const found = complaints.find((c) => c._id === activeComplaintId);
+  if (found) lastOpened.current = found;
+  const activeComplaint = found || (lastOpened.current?._id === activeComplaintId ? lastOpened.current : null);
 
   const handleComplaintUpdated = (updated) => {
     setComplaints((prev) => prev.map((c) => (c._id === updated._id ? updated : c)));
+    lastOpened.current = updated;
     loadWorkspace();
+    loadStats();
   };
 
   const openComplaint = async (id) => {
@@ -424,6 +527,11 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
       }
     }
     setActiveComplaintId(id);
+  };
+
+  const openSection = (id, section) => {
+    setFocusSection(section);
+    openComplaint(id);
   };
 
   const findMyLocality = () => {
@@ -450,7 +558,9 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
     try {
       const res = await api.put('/users/me/service-area', { points });
       setUser(res.data.user);
-      setAreaOnly(points.length >= 3);
+      setLocalityScope('All');
+      setPageCount(1);
+      loadWorkspace();
       setShowAreaModal(false);
       showToast(points.length ? 'Demarcated area saved.' : 'Boundary cleared.');
     } catch (err) {
@@ -460,9 +570,12 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
     }
   };
 
+  const permitted = user.permittedLocalities?.length ? user.permittedLocalities : [user.primaryLocality];
+
   const openComposer = (broadcast = null) => {
     setEditingBroadcast(broadcast);
-    setBcLocality(broadcast?.locality || user.primaryLocality);
+    setBcLocality(broadcast?.locality || permitted[0]);
+    setBcManual(false);
     setBcType(broadcast?.type || 'Alert');
     setBcTitle(broadcast?.title || '');
     setBcMessage(broadcast?.message || '');
@@ -486,25 +599,12 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
   const handleQuickAccept = async (e, c) => {
     e.stopPropagation();
     try {
-      if (role === 'authority') {
-        const res = await api.patch(`/complaints/${c._id}/decision`, {
-          decision: 'accepted',
-          message: `Accepted by ${user.authorityDepartment || c.routedDepartment}. Field crew assigned.`,
-        });
-        handleComplaintUpdated(res.data.complaint);
-        showToast(`${formatComplaintCode(c)} accepted.`);
-      } else if (role === 'volunteer') {
-        const fd = new FormData();
-        fd.append(
-          'message',
-          `${displayName} (${user.volunteerType || 'Volunteer'}) accepted this escalated complaint.`
-        );
-        const res = await api.post(`/complaints/${c._id}/thread`, fd);
-        handleComplaintUpdated(res.data.complaint);
-        showToast('Complaint taken up. Submit resolution proof when complete.');
-      }
+      const res = await api.post(`/complaints/${c._id}/accept`, {});
+      handleComplaintUpdated(res.data.complaint);
+      showToast(`${formatComplaintCode(c)} accepted. Submit resolution proof when complete.`);
     } catch (err) {
-      showToast(err.response?.data?.message || 'Action failed.');
+      showToast(errorText(err, 'Could not accept the complaint.'));
+      loadWorkspace();
     }
   };
 
@@ -514,9 +614,14 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
       showToast('Please enter both a headline and message.');
       return;
     }
+    const target = permitted.find((l) => l.toLowerCase() === bcLocality.trim().toLowerCase());
+    if (!target) {
+      showToast(`You can broadcast only inside your assigned area: ${permitted.join(', ')}.`);
+      return;
+    }
     try {
       const body = {
-        locality: bcLocality,
+        locality: target,
         type: bcType,
         title: bcTitle.trim(),
         message: bcMessage.trim(),
@@ -528,7 +633,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
       setBcMessage('');
       setShowBroadcastComposer(false);
       loadWorkspace();
-      showToast(`Broadcast ${editingBroadcast ? 'updated for' : 'published to'} ${bcLocality} residents.`);
+      showToast(`Broadcast ${editingBroadcast ? 'updated for' : 'published to'} ${target} residents.`);
     } catch (err) {
       showToast(err.response?.data?.message || 'Could not publish broadcast.');
     }
@@ -551,35 +656,27 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
     const q = qText.trim().toLowerCase();
     return list
       .filter((c) => {
-        const st = getUiState(c).key;
-        if (filterKey !== 'all') {
-          if (filterKey === 'active' && st !== 'open') return false;
-          if (filterKey === 'pending' && st !== 'pending') return false;
-          if (filterKey === 'rejected' && st !== 'rejected') return false;
-          if (filterKey === 'urgent' && st !== 'urgent') return false;
-          if (filterKey === 'review' && st !== 'resolved') return false;
-          if ((filterKey === 'resolved' || filterKey === 'closed') && st !== 'closed') return false;
-        }
+        if (!matchesFilter(c, filterKey)) return false;
         if (!q) return true;
-        const hay = `${formatComplaintCode(c)} ${c.title} ${c.description} ${c.category} ${c.locality} ${c.routedDepartment}`.toLowerCase();
+        const hay = `${formatComplaintCode(c)} ${c.title} ${c.description} ${c.category} ${c.locality} ${c.routedDepartment} ${c.owner?.name || ''}`.toLowerCase();
         return hay.includes(q);
       })
       .sort((a, b) =>
-        sortMode === 'votes'
+        sortMode === 'affected'
           ? (b.supporters?.length || 1) - (a.supporters?.length || 1)
           : new Date(b.createdAt) - new Date(a.createdAt)
       );
   };
 
+  const serverNow = nowMs + clockOffset;
+  const citizenView = role === 'citizen' || role === 'admin';
+
   const renderComplaintCard = (c) => {
-    const ui = getUiState(c);
-    const timer = getTimerInfo(c, nowMs);
+    const ui = getUiState(c, role);
+    const timer = getTimerInfo(c, serverNow);
     const code = formatComplaintCode(c);
     const isMarked = Boolean(bookmarks[c._id]);
-    const showQuickAccept =
-      approved &&
-      ((role === 'authority' && c.status === 'reported' && c.routedDepartment === user.authorityDepartment) ||
-        (role === 'volunteer' && c.isEscalated && !['fix_submitted', 'verified'].includes(c.status) && !isParticipantOf(c, user)));
+    const accepted = ownerLine(c);
 
     return (
       <div className="bmwrap" key={c._id}>
@@ -587,9 +684,9 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
           className="ccard"
           data-s={ui.key}
           style={{ paddingBlock: compactCards ? '12px' : '18px' }}
-          onClick={() => setActiveComplaintId(c._id)}
+          onClick={() => openSection(c._id, '')}
           tabIndex={0}
-          onKeyDown={(e) => e.key === 'Enter' && e.target === e.currentTarget && setActiveComplaintId(c._id)}
+          onKeyDown={(e) => e.key === 'Enter' && e.target === e.currentTarget && openSection(c._id, '')}
         >
           <div className="complaint-ref-top">
             <small>Complaint ID</small>
@@ -597,9 +694,12 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
           </div>
           <h3>{c.title}</h3>
           <div className="ctags">
-            <span className="chip">{c.category}</span>
             <span className={`badge ${ui.badgeClass}`}>{ui.label}</span>
-            {c.forwardedToEmail && (
+            {ui.tags.map((t) => (
+              <span key={t.key} className={`badge ${t.badgeClass}`}>{t.label}</span>
+            ))}
+            <span className="chip">{c.category}</span>
+            {c.forwardedToEmail && c.emailDelivery === 'sent' && (
               <span className="badge b-urgent">
                 <DashIcon name="mega" /> Emailed: {c.forwardedToEmail}
               </span>
@@ -609,12 +709,17 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                 <DashIcon name="user" /> Filed by you
               </span>
             )}
-            {c.resolvedByName && (
-              <span className="badge b-help">
-                <DashIcon name="shield" /> {c.resolvedByName}
-              </span>
-            )}
           </div>
+          {accepted && (
+            <div className={`owner-line ${c.owner.role}`}>
+              <DashIcon name="shield" /> <span>{accepted}{isOwner(c, user) ? ' (you)' : ''}</span>
+            </div>
+          )}
+          {!accepted && c.resolvedByName && (
+            <div className="owner-line volunteer">
+              <DashIcon name="shield" /> <span>Resolution by {c.resolvedByName}</span>
+            </div>
+          )}
           <div className={`complaint-timer ${timer.tone}`}>
             <DashIcon name="clock" />
             <span>
@@ -631,7 +736,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
               )}
             </span>
           </div>
-          {c.authorityResponse?.message && (
+          {c.authorityResponse?.message && !c.isEscalated && (
             <div className="tile-response">
               <strong>Response:</strong> {c.authorityResponse.message}
             </div>
@@ -655,17 +760,25 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                 </>
               )}
             </span>
-            <span>▲ {c.supporters?.length || 1} affected</span>
+            <span>{citizenView ? '▲ ' : ''}{c.supporters?.length || 1} affected</span>
             <span>{c.routedDepartment}</span>
           </div>
-          <span className="time-stamp">Registered: {formatExactTime(c.createdAt)}</span>
-          {showQuickAccept && (
-            <div className="card-acts">
+          <span className="time-stamp">
+            {[['Registered', c.createdAt], ...milestones(c)].map(([label, at]) => `${label}: ${formatExactTime(at)}`).join(' · ')}
+          </span>
+          <div className="card-acts">
+            <button type="button" className="btn small" onClick={(e) => { e.stopPropagation(); openSection(c._id, 'thread'); }}>
+              <DashIcon name="people" /> Thread ({c.thread?.length || 0})
+            </button>
+            <button type="button" className="btn small" onClick={(e) => { e.stopPropagation(); openSection(c._id, 'history'); }}>
+              <DashIcon name="clock" /> History ({c.history?.length || 0})
+            </button>
+            {canAccept(c, user) && (
               <button type="button" className="btn small primary" onClick={(e) => handleQuickAccept(e, c)}>
                 <DashIcon name="check" /> {role === 'volunteer' ? 'I’ll take this on' : 'Accept'}
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </article>
         <button
           type="button"
@@ -694,7 +807,9 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
           </span>
           <span className="mt">{b.pinned ? '📌 ' : ''}{b.title}</span>
           <span className="mx">{b.message}</span>
-          <span className="time-stamp">Posted: {formatExactTime(b.createdAt)}</span>
+          <span className="time-stamp">
+            {b.postedByName ? `Sent by ${b.postedByName} · ` : ''}Posted: {formatExactTime(b.createdAt)}
+          </span>
         </span>
       </button>
     );
@@ -736,6 +851,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
             label: `${user.volunteerType || 'Volunteer'} Desk`,
             items: [
               { id: 'home', label: 'Home', icon: 'home' },
+              { id: 'desk', label: 'Locality Complaint Desk', icon: 'clip', count: deskComplaints.length },
               { id: 'escalations', label: 'Escalation Box', icon: 'alert', count: escalatedComplaints.length },
               { id: 'resolutions', label: 'My Resolutions', icon: 'check' },
               { id: 'bookmarks', label: 'My Bookmarks', icon: 'mark' },
@@ -800,12 +916,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
     help: 'Help & Support',
   };
 
-  const totalCount = statSource.length;
-  const resolvedCount = statSource.filter((c) => getUiState(c).key === 'closed').length;
-  const reviewCount = statSource.filter((c) => getUiState(c).key === 'resolved').length;
-  const activeCount = statSource.filter((c) => getUiState(c).key === 'open').length;
-  const pendingEscCount = statSource.filter((c) => c.isEscalated && c.status !== 'verified').length;
-  const resolutionPct = totalCount ? Math.round((resolvedCount / totalCount) * 100) : 0;
+  const fixedCount = myComplaints.filter((c) => categories.get(c._id) === 'fully_resolved').length;
 
   const filteredBroadcasts = broadcasts.filter((b) => {
     if (bcFilter === 'all') return true;
@@ -815,45 +926,26 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
   const bookmarkedComplaints = complaints.filter((c) => Boolean(bookmarks[c._id]));
 
   const renderLiveStatusCard = () => {
-    const totBar = Math.max(1, activeCount + reviewCount + pendingEscCount + resolvedCount);
+    const n = homeStats?.counts;
+    const open = (key) => {
+      if (key === 'total') goToView('stats');
+      else if (key === 'escalated' || key === 'rejected' || key === 'urgentHigher') {
+        setEscFilter(key === 'escalated' ? 'all' : key === 'urgentHigher' ? 'urgent_higher' : 'rejected');
+        goToView('escalations');
+      } else {
+        setDeskFilter({ open: 'open', inProgress: 'in_progress', resolved: 'resolved', fullyResolved: 'fully_resolved' }[key]);
+        goToView('desk');
+      }
+    };
     return (
       <section className="box live">
         <div className="live-h">
-          <h2>{localityScope === 'All' ? user.primaryLocality : localityScope} · Live Status</h2>
+          <h2>{homeStats?.scope?.label || user.primaryLocality} · Live Status</h2>
           <button type="button" className="barlink" onClick={() => goToView('stats')}>
             Detailed statistics →
           </button>
         </div>
-        <div className="kpis">
-          <button type="button" className="kpi" onClick={() => goToView(role === 'volunteer' ? 'resolutions' : 'desk')}>
-            <b>{activeCount}</b>
-            <span>Active (72h)</span>
-          </button>
-          <button type="button" className="kpi" onClick={() => goToView(role === 'volunteer' ? 'resolutions' : 'desk')}>
-            <b>{reviewCount}</b>
-            <span>24h Review</span>
-          </button>
-          <button type="button" className="kpi" onClick={() => goToView('escalations')}>
-            <b>{escalatedComplaints.length}</b>
-            <span>Escalation Box</span>
-          </button>
-          <button type="button" className="kpi" onClick={() => goToView('resolutions')}>
-            <b>{resolvedCount}</b>
-            <span>Resolved</span>
-          </button>
-        </div>
-        <div className="stackbar">
-          <i style={{ width: `${(activeCount / totBar) * 100}%`, background: 'var(--green)' }} />
-          <i style={{ width: `${(reviewCount / totBar) * 100}%`, background: '#E39A72' }} />
-          <i style={{ width: `${(pendingEscCount / totBar) * 100}%`, background: 'var(--brass-2)' }} />
-          <i style={{ width: `${(resolvedCount / totBar) * 100}%`, background: 'var(--ok)' }} />
-        </div>
-        <div className="legend">
-          <em style={{ '--c': 'var(--green)' }}>Active ({activeCount})</em>
-          <em style={{ '--c': '#E39A72' }}>24h Review ({reviewCount})</em>
-          <em style={{ '--c': 'var(--brass-2)' }}>Escalated ({pendingEscCount})</em>
-          <em style={{ '--c': 'var(--ok)' }}>Resolved ({resolvedCount})</em>
-        </div>
+        <StatusTotals counts={n} compact onSelect={open} />
       </section>
     );
   };
@@ -884,7 +976,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
 
           {role === 'authority' ? (
             <button type="button" className="chip-l clickable" onClick={() => setShowAreaModal(true)}>
-              <DashIcon name="map" /> {localityScope === 'All' ? 'All Localities' : localityScope}
+              <DashIcon name="map" /> {localityScope === 'All' ? 'My assigned area' : localityScope}
             </button>
           ) : (
             <span className="chip-l" title="Your registered primary locality">
@@ -1005,6 +1097,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
               ))}
             </nav>
 
+            <Link className="side-privacy" to="/privacy">Privacy Policy</Link>
             <div className="connect-box">
               <div className="grp">Connect with Us</div>
               <div className="connect-links">
@@ -1085,22 +1178,11 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                             placeholder="Search complaints…"
                           />
                         </div>
-                        <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
-                          <option value="votes">Most affected</option>
+                        <select value={sortBy} onChange={(e) => setSortBy(e.target.value)} aria-label="Sort complaints">
+                          <option value="affected">Most affected</option>
                           <option value="recent">Most recent</option>
                         </select>
-                        <div className="seg">
-                          {['all', 'active', 'pending', 'rejected', 'review', 'resolved'].map((f) => (
-                            <button
-                              key={f}
-                              type="button"
-                              aria-pressed={deskFilter === f}
-                              onClick={() => setDeskFilter(f)}
-                            >
-                              {f === 'all' ? 'All' : f.charAt(0).toUpperCase() + f.slice(1)}
-                            </button>
-                          ))}
-                        </div>
+                        <FilterRow options={BOARD_FILTERS} value={deskFilter} onChange={setDeskFilter} />
                       </div>
                       <div className="box-body">
                         <div className="feed">
@@ -1176,7 +1258,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                           Every complaint deserves action. <em>Every action deserves accountability.</em>
                         </h2>
                         <p>
-                          Authorities resolve within the SLA window; citizens verify submitted resolutions within <b>24 hours</b>.
+                          Authorities resolve within <b>72 hours</b>; citizens verify submitted resolutions within <b>24 hours</b>.
                         </p>
                       </div>
                       <button type="button" className="btn line-l small" disabled={!approved} onClick={() => openComposer()}>
@@ -1205,13 +1287,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                             placeholder="Search Complaint ID, issue…"
                           />
                         </div>
-                        <div className="seg">
-                          {['all', 'active', 'review', 'closed'].map((f) => (
-                            <button key={f} type="button" aria-pressed={deskFilter === f} onClick={() => setDeskFilter(f)}>
-                              {f === 'all' ? 'All' : f === 'active' ? '72h Resolve' : f === 'review' ? '24h Review' : 'Closed'}
-                            </button>
-                          ))}
-                        </div>
+                        <FilterRow options={DESK_FILTERS} value={deskFilter} onChange={setDeskFilter} />
                       </div>
                       <div className="box-body">
                         <div className="feed">
@@ -1242,13 +1318,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                             placeholder="Search escalations…"
                           />
                         </div>
-                        <div className="seg">
-                          {['all', 'pending', 'rejected', 'urgent'].map((f) => (
-                            <button key={f} type="button" aria-pressed={escFilter === f} onClick={() => setEscFilter(f)}>
-                              {f === 'all' ? 'All' : f.charAt(0).toUpperCase() + f.slice(1)}
-                            </button>
-                          ))}
-                        </div>
+                        <FilterRow options={BOX_FILTERS} value={escFilter} onChange={setEscFilter} />
                       </div>
                       <div className="box-body">
                         <div className="feed">
@@ -1290,7 +1360,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                         </div>
                       </div>
                       <div className="chfoot">
-                        <DashIcon name="shield" /> Resident Feed · {localityScope === 'All' ? 'All Localities' : localityScope}
+                        <DashIcon name="shield" /> Resident Feed · {permitted.join(', ')}
                       </div>
                     </section>
                   </div>
@@ -1304,7 +1374,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                 </>
               ) : (
                 <>
-                  <div className="top-row">
+                  <div className="top-row single">
                     <section className="hero">
                       <img className="hero-logo" src="/logo.jpg" alt="City Fix logo" />
                       <div className="hero-copy">
@@ -1324,11 +1394,10 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                           </em>
                         </h2>
                         <p>
-                          Escalated complaints whose official SLA expired are open here. Only the filing citizen can accept or reject your fix within <b>24 hours</b>.
+                          Accept an open or escalated complaint to make it yours. Only the filing citizen can accept or reject your fix within <b>24 hours</b>.
                         </p>
                       </div>
                     </section>
-                    {renderLiveStatusCard()}
                   </div>
 
                   <div className="home-tiles three-col">
@@ -1350,13 +1419,14 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                             placeholder="Search escalated issues…"
                           />
                         </div>
+                        <FilterRow options={BOX_FILTERS} value={escFilter} onChange={setEscFilter} />
                       </div>
                       <div className="box-body">
                         <div className="feed">
-                          {filterList(escalatedComplaints, 'all', escSearchQ).length === 0 ? (
-                            <div className="empty-state">No escalated complaints waiting right now.</div>
+                          {filterList(escalatedComplaints, escFilter, escSearchQ).length === 0 ? (
+                            <div className="empty-state">No escalated complaints match this filter.</div>
                           ) : (
-                            filterList(escalatedComplaints, 'all', escSearchQ).map(renderComplaintCard)
+                            filterList(escalatedComplaints, escFilter, escSearchQ).map(renderComplaintCard)
                           )}
                         </div>
                       </div>
@@ -1380,13 +1450,18 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                             placeholder="Search my resolutions…"
                           />
                         </div>
+                        <FilterRow
+                          options={RESOLUTION_CATEGORIES.map(([k, label]) => [k, `${label} (${myComplaints.filter((c) => categories.get(c._id) === k).length})`])}
+                          value={resTab}
+                          onChange={setResTab}
+                        />
                       </div>
                       <div className="box-body">
                         <div className="feed">
-                          {filterList(myComplaints, 'all', mySearchQ).length === 0 ? (
-                            <div className="empty-state">Complaints you take up appear here.</div>
+                          {filterList(myComplaints.filter((c) => categories.get(c._id) === resTab), 'all', mySearchQ).length === 0 ? (
+                            <div className="empty-state">Nothing in this category. Complaints you take up appear here.</div>
                           ) : (
-                            filterList(myComplaints, 'all', mySearchQ).map(renderComplaintCard)
+                            filterList(myComplaints.filter((c) => categories.get(c._id) === resTab), 'all', mySearchQ).map(renderComplaintCard)
                           )}
                         </div>
                       </div>
@@ -1411,7 +1486,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                                 className={`notify-item ${readNotifs.has(n.key) ? 'read' : 'unread'}`}
                                 onClick={() => {
                                   markNotifRead(n.key);
-                                  openComplaint(n.complaintId);
+                                  openSection(n.complaintId, n.cat === 'mention' ? 'thread' : '');
                                 }}
                               >
                                 <span className="ni">
@@ -1444,10 +1519,12 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
           )}
 
           {(activeView === 'board' || activeView === 'desk') && (
-            <div className="cf-view">
+            <div className="cf-view" key={activeView}>
               <p className="lede">
-                Browse active, in-review, and resolved complaints across{' '}
-                {localityScope === 'All' ? 'all covered localities' : localityScope}.
+                {activeView === 'desk'
+                  ? 'Complaints still inside their 72-hour resolution window, and closed ones'
+                  : 'Browse every complaint'}{' '}
+                {localityScope === 'All' ? (role === 'authority' ? 'in your assigned area' : 'across all covered localities') : `in ${localityScope}`}.
               </p>
               <div className="box pad" style={{ display: 'grid', gap: '12px' }}>
                 <div className="tools" style={{ padding: 0, borderBottom: 0 }}>
@@ -1460,39 +1537,34 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                       placeholder="Search Complaint ID, title, category, or street…"
                     />
                   </div>
-                  <select value={localityScope} onChange={(e) => setLocalityScope(e.target.value)}>
-                    <option value="All">All Localities</option>
-                    {LOCALITIES.map((l) => (
+                  <select value={localityScope} onChange={(e) => setLocalityScope(e.target.value)} aria-label="Locality">
+                    <option value="All">{role === 'authority' ? 'My assigned area' : 'All Localities'}</option>
+                    {(role === 'authority' ? permitted : LOCALITIES).map((l) => (
                       <option key={l} value={l}>
                         {l}
                       </option>
                     ))}
                   </select>
-                  <button type="button" className="btn small" onClick={findMyLocality}>
-                    <DashIcon name="pin" /> Find my locality
-                  </button>
-                  {role === 'authority' && (user.serviceArea || []).length >= 3 && (
-                    <button type="button" className="btn small" aria-pressed={areaOnly} onClick={() => setAreaOnly((v) => !v)}>
-                      {areaOnly ? 'Showing my demarcated area' : 'Limit to my demarcated area'}
+                  {role !== 'authority' && (
+                    <button type="button" className="btn small" onClick={findMyLocality}>
+                      <DashIcon name="pin" /> Find my locality
                     </button>
                   )}
-                  <div className="seg wrap">
-                    {['all', 'active', 'pending', 'rejected', 'review', 'closed'].map((f) => (
-                      <button key={f} type="button" aria-pressed={deskFilter === f} onClick={() => setDeskFilter(f)}>
-                        {f.charAt(0).toUpperCase() + f.slice(1)}
-                      </button>
-                    ))}
-                  </div>
+                  <FilterRow wrap options={activeView === 'desk' ? DESK_FILTERS : BOARD_FILTERS} value={deskFilter} onChange={setDeskFilter} />
                 </div>
               </div>
               <div className="feed">
-                {filterList(activeView === 'desk' ? deskComplaints : scopedComplaints, deskFilter, searchQ, sortBy).map(
-                  renderComplaintCard
+                {filterList(activeView === 'desk' ? deskComplaints : scopedComplaints, deskFilter, searchQ, citizenView ? sortBy : 'recent').length === 0 ? (
+                  <div className="empty-state">No complaints in this view.</div>
+                ) : (
+                  filterList(activeView === 'desk' ? deskComplaints : scopedComplaints, deskFilter, searchQ, citizenView ? sortBy : 'recent').map(
+                    renderComplaintCard
+                  )
                 )}
               </div>
-              {complaints.length < totalAvailable && (
+              {totalAvailable > 0 && (
                 <button type="button" className="btn small" onClick={() => setPageCount((n) => n + 1)}>
-                  Load older complaints ({totalAvailable - complaints.length} more)
+                  Load older complaints ({totalAvailable} more)
                 </button>
               )}
             </div>
@@ -1503,7 +1575,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
               <div className="tnote">
                 <DashIcon name="alert" />
                 <p>
-                  <strong>Escalation Box:</strong> Complaints whose official resolution timer expired or whose fix was rejected by the complainant. Verified Volunteers, NGOs, Brands, and Authorities can submit photo-verified fixes here.
+                  <strong>Escalation Box:</strong> Complaints with no resolution within 72 hours, or whose fix the complainant rejected. One verified authority or volunteer can accept each complaint and submit a photo-verified fix. After a further 72 hours it is forwarded to the higher authority.
                 </p>
               </div>
               <div className="box pad">
@@ -1517,13 +1589,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                       placeholder="Search escalated complaints…"
                     />
                   </div>
-                  <div className="seg wrap">
-                    {['all', 'pending', 'rejected', 'urgent'].map((f) => (
-                      <button key={f} type="button" aria-pressed={escFilter === f} onClick={() => setEscFilter(f)}>
-                        {f === 'all' ? 'All' : f.charAt(0).toUpperCase() + f.slice(1)}
-                      </button>
-                    ))}
-                  </div>
+                  <FilterRow wrap options={BOX_FILTERS} value={escFilter} onChange={setEscFilter} />
                 </div>
               </div>
               <div className="feed">
@@ -1536,94 +1602,75 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
             </div>
           )}
 
-          {(activeView === 'my' || activeView === 'resolutions') && (
-            <div className="cf-view">
-              <section className="box pad">
-                <div className="activity-summary-head">
-                  <div>
-                    <h2>{role === 'citizen' ? 'Complaint Activity Dashboard' : 'My Resolutions Dashboard'}</h2>
-                    <p className="hint">Click any metric tile below to filter your list.</p>
-                  </div>
-                  <button type="button" className="activity-total" onClick={() => setMyFilter('all')}>
-                    <b>{myComplaints.length}</b>
-                    <small>Total</small>
-                  </button>
-                </div>
-                <div className="activity-summary-grid">
-                  {[
-                    ['active', 'Active'],
-                    ['pending', 'Pending'],
-                    ['rejected', 'Rejected'],
-                    ['urgent', 'Urgent'],
-                    ['review', 'In Review'],
-                    ['closed', 'Resolved'],
-                  ].map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      className="act-metric"
-                      aria-pressed={myFilter === key}
-                      onClick={() => setMyFilter(key)}
-                    >
-                      <b>{filterList(myComplaints, key, '').length}</b>
-                      <span>{label}</span>
+          {(activeView === 'my' || activeView === 'resolutions') && (() => {
+            const responder = role !== 'citizen';
+            const tabs = responder ? RESOLUTION_CATEGORIES : BOARD_FILTERS.slice(1).map(([k, label]) => [k, label, '']);
+            const selected = responder ? resTab : myFilter;
+            const select = responder ? setResTab : setMyFilter;
+            const inTab = (c, key) => (key === 'all' ? true : responder ? categories.get(c._id) === key : matchesFilter(c, key));
+            const closed = myComplaints.filter((c) => inTab(c, 'fully_resolved')).length;
+            const rate = myComplaints.length ? Math.round((closed / myComplaints.length) * 100) : 0;
+            const shown = filterList(myComplaints.filter((c) => inTab(c, selected)), 'all', mySearchQ);
+            return (
+              <div className="cf-view">
+                <section className="box pad">
+                  <div className="activity-summary-head">
+                    <div>
+                      <h2>{responder ? 'My Resolutions Dashboard' : 'Complaint Activity Dashboard'}</h2>
+                      <p className="hint">Choose a category to filter your list.</p>
+                    </div>
+                    <button type="button" className="activity-total" onClick={() => select('all')} aria-pressed={selected === 'all'}>
+                      <b>{myComplaints.length}</b>
+                      <small>Total</small>
                     </button>
-                  ))}
-                </div>
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
-                    <span className="hint">Overall Resolution Rate</span>
-                    <strong>
-                      {myComplaints.length
-                        ? Math.round(
-                            (filterList(myComplaints, 'closed', '').length / myComplaints.length) * 100
-                          )
-                        : 0}
-                      %
-                    </strong>
                   </div>
-                  <span className="progress-track">
-                    <i
-                      style={{
-                        width: `${
-                          myComplaints.length
-                            ? Math.round(
-                                (filterList(myComplaints, 'closed', '').length / myComplaints.length) * 100
-                              )
-                            : 0
-                        }%`,
-                      }}
+                  <div className={`activity-summary-grid ${responder ? 'five' : ''}`}>
+                    {tabs.map(([key, label, help]) => (
+                      <button key={key} type="button" className={`act-metric m-${key}`} aria-pressed={selected === key} onClick={() => select(key)}>
+                        <b>{myComplaints.filter((c) => inTab(c, key)).length}</b>
+                        <span>{label}</span>
+                        {help && <small>{help}</small>}
+                      </button>
+                    ))}
+                  </div>
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                      <span className="hint">Overall Resolution Rate</span>
+                      <strong>{rate}%</strong>
+                    </div>
+                    <span className="progress-track">
+                      <i style={{ width: `${rate}%` }} />
+                    </span>
+                  </div>
+                </section>
+
+                <div className="tools" style={{ padding: 0, borderBottom: 0 }}>
+                  <div className="search">
+                    <DashIcon name="search" />
+                    <input
+                      type="search"
+                      value={mySearchQ}
+                      onChange={(e) => setMySearchQ(e.target.value)}
+                      placeholder="Search by complaint ID, title, or locality…"
                     />
-                  </span>
+                  </div>
+                  {selected !== 'all' && (
+                    <button type="button" className="btn small" onClick={() => select('all')}>
+                      Show all
+                    </button>
+                  )}
                 </div>
-              </section>
 
-              <div className="tools" style={{ padding: 0, borderBottom: 0 }}>
-                <div className="search">
-                  <DashIcon name="search" />
-                  <input
-                    type="search"
-                    value={mySearchQ}
-                    onChange={(e) => setMySearchQ(e.target.value)}
-                    placeholder="Search by complaint ID, title, or locality…"
-                  />
+                <div className="feed" key={selected}>
+                  {shown.length === 0 ? (
+                    <div className="empty-state">No complaints in this view yet.</div>
+                  ) : (
+                    shown.map(renderComplaintCard)
+                  )}
                 </div>
-                {myFilter !== 'all' && (
-                  <button type="button" className="btn small" onClick={() => setMyFilter('all')}>
-                    Reset filter
-                  </button>
-                )}
               </div>
-
-              <div className="feed">
-                {filterList(myComplaints, myFilter, mySearchQ).length === 0 ? (
-                  <div className="empty-state">No complaints in this view yet.</div>
-                ) : (
-                  filterList(myComplaints, myFilter, mySearchQ).map(renderComplaintCard)
-                )}
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {activeView === 'bookmarks' && (
             <div className="cf-view">
@@ -1632,7 +1679,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                 {[
                   ['all', `All (${bookmarkedComplaints.length})`],
                   ['esc', `Escalated (${bookmarkedComplaints.filter((c) => c.isEscalated).length})`],
-                  ['closed', `Resolved (${bookmarkedComplaints.filter((c) => c.status === 'verified').length})`],
+                  ['closed', `Fully Resolved (${bookmarkedComplaints.filter((c) => c.status === 'verified').length})`],
                 ].map(([k, lbl]) => (
                   <button key={k} type="button" aria-pressed={bmFilter === k} onClick={() => setBmFilter(k)}>
                     {lbl}
@@ -1687,6 +1734,9 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
           {activeView === 'notifications' && (
             <div className="cf-view">
               <section className="box pad" style={{ display: 'grid', gap: '14px' }}>
+                {role === 'authority' && (
+                  <p className="hint">You are alerted at 10, 8, 4 and 2 hours before a deadline in your area, when a resolution is rejected, and for new messages on accepted complaints.</p>
+                )}
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
                   <div>
                     <h2>Recent notifications</h2>
@@ -1714,7 +1764,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                         className={`notify-item ${isRead ? 'read' : 'unread'}`}
                         onClick={() => {
                           markNotifRead(n.key);
-                          setActiveComplaintId(n.complaintId);
+                          openSection(n.complaintId, n.cat === 'mention' ? 'thread' : '');
                         }}
                       >
                         <span className="ni">
@@ -1736,178 +1786,42 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
             </div>
           )}
 
-          {activeView === 'stats' && (
-            <div className="cf-view">
-              <div className="stats-hero-strip">
-                <div>
-                  <h2>
-                    {role === 'volunteer'
-                      ? `${displayName} · Impact Statistics`
-                      : `${localityScope === 'All' ? 'City-wide' : localityScope} · Civic Performance`}
-                  </h2>
-                  <p>Real-time grievance resolution metrics and accountability tracking.</p>
-                </div>
-                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                  <button type="button" className="btn line-l small" onClick={() => window.print()}>
-                    Print
-                  </button>
-                  <button
-                    type="button"
-                    className="btn line-l small"
-                    onClick={() => downloadCsvReport(`cityfix-${role}-statistics.csv`, statSource, displayName)}
-                  >
-                    Export CSV
-                  </button>
-                </div>
+          {activeView === 'stats' && (() => {
+            const exportCsv = () =>
+              downloadCsvReport(`cityfix-${role}-statistics.csv`, role === 'volunteer' || role === 'authority' ? (role === 'volunteer' ? myComplaints : scopedComplaints) : scopedComplaints, displayName);
+            return (
+              <div className="cf-view stats-view">
+                {role !== 'volunteer' && (
+                  <label className="stat-scope">
+                    <span className="hint">Locality</span>
+                    <select value={localityScope} onChange={(e) => setLocalityScope(e.target.value)}>
+                      <option value="All">
+                        {role === 'authority' ? 'My assigned area' : role === 'admin' ? 'City-wide' : `My locality (${user.primaryLocality})`}
+                      </option>
+                      {(role === 'authority' ? permitted : LOCALITIES).map((l) => (
+                        <option key={l} value={l}>{l}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {!stats ? (
+                  <div className="empty-state">Calculating statistics…</div>
+                ) : role === 'volunteer' ? (
+                  <VolunteerStats
+                    stats={stats}
+                    name={displayName}
+                    subtitle={`${user.volunteerType || 'Volunteer'} · ${user.primaryLocality}`}
+                    onExport={exportCsv}
+                    onOpen={openComplaint}
+                  />
+                ) : role === 'authority' ? (
+                  <AreaStats stats={stats} label={stats.scope.label} department={user.authorityDepartment} onExport={exportCsv} />
+                ) : (
+                  <LocalityStats stats={stats} label={stats.scope.label} onExport={exportCsv} />
+                )}
               </div>
-
-              {role === 'volunteer' && (
-                <div className="seg wrap">
-                  {[
-                    ['summary', 'Summary'],
-                    ['charts', 'Charts'],
-                    ['records', 'Records'],
-                  ].map(([k, lbl]) => (
-                    <button key={k} type="button" aria-pressed={statTab === k} onClick={() => setStatTab(k)}>
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {(role !== 'volunteer' || statTab === 'summary') && (
-                <div className="s-top">
-                  <section className="rate-card">
-                    <h2>Resolution Rate</h2>
-                    <div
-                      className="donut"
-                      style={{
-                        background: `conic-gradient(#F2A77A ${resolutionPct}%, rgba(255,255,255,0.16) 0)`,
-                      }}
-                    >
-                      <div>
-                        <b>{resolutionPct}%</b>
-                        <span>resolved</span>
-                      </div>
-                    </div>
-                    <p>
-                      {resolvedCount} of {totalCount} complaints resolved
-                    </p>
-                  </section>
-
-                  <div className="stats-kpis">
-                    <div className="stat-card">
-                      <span className="s-ic">
-                        <DashIcon name="clip" />
-                      </span>
-                      <div>
-                        <b>{totalCount}</b>
-                        <span>Total Complaints</span>
-                      </div>
-                    </div>
-                    <div className="stat-card">
-                      <span className="s-ic o">
-                        <DashIcon name="clock" />
-                      </span>
-                      <div>
-                        <b>{activeCount}</b>
-                        <span>Active (In SLA)</span>
-                      </div>
-                    </div>
-                    <div className="stat-card">
-                      <span className="s-ic o">
-                        <DashIcon name="alert" />
-                      </span>
-                      <div>
-                        <b>{pendingEscCount}</b>
-                        <span>Escalated</span>
-                      </div>
-                    </div>
-                    <div className="stat-card">
-                      <span className="s-ic">
-                        <DashIcon name="shield" />
-                      </span>
-                      <div>
-                        <b>{reviewCount}</b>
-                        <span>In 24h Citizen Review</span>
-                      </div>
-                    </div>
-                    <div className="stat-card">
-                      <span className="s-ic">
-                        <DashIcon name="check" />
-                      </span>
-                      <div>
-                        <b>{resolvedCount}</b>
-                        <span>Verified &amp; Closed</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {(role !== 'volunteer' || statTab === 'charts') && (
-                <div className="two">
-                  <section className="box pad">
-                    <h2>Issues by Category</h2>
-                    <p className="hint" style={{ marginBottom: '14px' }}>
-                      Most reported civic categories first
-                    </p>
-                    {categoryCounts.length === 0 ? (
-                      <p className="hint">No complaints recorded yet.</p>
-                    ) : (
-                      categoryCounts.map(([cat, cnt]) => (
-                        <div className="catrow" key={cat}>
-                          <span>{cat}</span>
-                          <span className="bar">
-                            <i style={{ width: `${(cnt / (categoryCounts[0][1] || 1)) * 100}%` }} />
-                          </span>
-                          <strong>{cnt}</strong>
-                        </div>
-                      ))
-                    )}
-                  </section>
-
-                  <section className="box pad">
-                    <h2>Locality Leaderboard</h2>
-                    <p className="hint" style={{ marginBottom: '14px' }}>
-                      Ranked by citizen-verified resolutions
-                    </p>
-                    {leaderboard.map((row, idx) => (
-                      <div className="catrow" key={row.locality}>
-                        <span>
-                          #{idx + 1} {row.locality}
-                        </span>
-                        <span className="bar">
-                          <i
-                            style={{
-                              width: `${(row.resolvedCount / (leaderboard[0]?.resolvedCount || 1)) * 100}%`,
-                              background: idx === 0 ? 'var(--green)' : 'var(--brass)',
-                            }}
-                          />
-                        </span>
-                        <strong>{row.resolvedCount}</strong>
-                      </div>
-                    ))}
-                  </section>
-                </div>
-              )}
-
-              {(role !== 'volunteer' || statTab === 'charts') && <DailyTrend complaints={statSource} />}
-
-              {role === 'volunteer' && statTab === 'records' && (
-                <section className="box pad">
-                  <h2 style={{ marginBottom: '12px' }}>Your Complaint Record</h2>
-                  <div className="feed">
-                    {myComplaints.length === 0 ? (
-                      <div className="empty-state">No records yet.</div>
-                    ) : (
-                      myComplaints.map(renderComplaintCard)
-                    )}
-                  </div>
-                </section>
-              )}
-            </div>
-          )}
+            );
+          })()}
 
           {activeView === 'authorities' && (
             <div className="cf-view">
@@ -1953,7 +1867,7 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                   <h2>Badges &amp; Community Standing</h2>
                   <p>Earn verified civic badges as citizens confirm your resolutions.</p>
                 </div>
-                <span className="badge b-brass">{resolvedCount} Verified Fixes</span>
+                <span className="badge b-brass">{fixedCount} Verified Fixes</span>
               </section>
               <div className="two">
                 <section className="box pad">
@@ -1962,8 +1876,8 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                     {[
                       ['First Responder', 'Take up an escalated case', myComplaints.length >= 1],
                       ['Verified Partner', 'Approved community account', Boolean(user.isVerifiedPartner)],
-                      ['Clean Sweep', 'Complete 3 sanitation/drain fixes', resolvedCount >= 3],
-                      ['City Guardian', 'Complete 10 verified resolutions', resolvedCount >= 10],
+                      ['Clean Sweep', 'Complete 3 sanitation/drain fixes', fixedCount >= 3],
+                      ['City Guardian', 'Complete 10 verified resolutions', fixedCount >= 10],
                     ].map(([title, sub, earned]) => (
                       <div key={title} className={`medal ${earned ? '' : 'lock'}`}>
                         <div className="disc">
@@ -2004,15 +1918,15 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
           {activeView === 'ratings' && (
             <div className="cf-view">
               <p className="lede">Citizen ratings received on your verified resolutions.</p>
-              <RatingBreakdown complaints={myComplaints} />
+              <RatingBreakdown complaints={myComplaints.filter((c) => idOf(c.resolvedBy) === user.id)} />
               <section className="box pad">
                 <h2 style={{ marginBottom: '10px' }}>Recent Citizen Reviews</h2>
                 <div className="feed">
-                  {myComplaints.filter((c) => c.rating?.stars).length === 0 ? (
+                  {myComplaints.filter((c) => c.rating?.stars && idOf(c.resolvedBy) === user.id).length === 0 ? (
                     <div className="empty-state">No citizen ratings yet.</div>
                   ) : (
                     myComplaints
-                      .filter((c) => c.rating?.stars)
+                      .filter((c) => c.rating?.stars && idOf(c.resolvedBy) === user.id)
                       .map((c) => (
                         <div key={c._id} className="box pad" style={{ background: 'var(--ivory)' }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
@@ -2199,7 +2113,8 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
         key={activeComplaintId || "none"}
         complaint={activeComplaint}
         user={user}
-        nowMs={nowMs}
+        nowMs={serverNow}
+        focusSection={focusSection}
         onClose={() => setActiveComplaintId(null)}
         onUpdated={handleComplaintUpdated}
         onToast={showToast}
@@ -2227,6 +2142,10 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                 <div>
                   <small>Category</small>
                   <strong>{activeBroadcast.type}</strong>
+                </div>
+                <div>
+                  <small>Sent by</small>
+                  <strong>{activeBroadcast.postedByName || activeBroadcast.department}</strong>
                 </div>
                 <div>
                   <small>Posted on</small>
@@ -2265,13 +2184,34 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
                   <option value="Update">Update</option>
                 </select>
                 <label>Target Locality</label>
-                <select value={bcLocality} onChange={(e) => setBcLocality(e.target.value)}>
-                  {LOCALITIES.map((l) => (
+                <select
+                  value={bcManual ? '__manual' : bcLocality}
+                  onChange={(e) => {
+                    const manual = e.target.value === '__manual';
+                    setBcManual(manual);
+                    setBcLocality(manual ? '' : e.target.value);
+                  }}
+                >
+                  {permitted.map((l) => (
                     <option key={l} value={l}>
                       {l}
                     </option>
                   ))}
+                  <option value="__manual">Enter a locality name manually…</option>
                 </select>
+                {bcManual && (
+                  <input
+                    type="text"
+                    value={bcLocality}
+                    maxLength={80}
+                    onChange={(e) => setBcLocality(e.target.value)}
+                    placeholder="Locality name inside your assigned area"
+                    aria-label="Locality name"
+                  />
+                )}
+                <p className="hint">
+                  Permitted area: {permitted.join(', ')}. It follows your primary locality and demarcated boundary.
+                </p>
                 <label>Headline</label>
                 <input
                   type="text"
@@ -2314,35 +2254,21 @@ export default function DashboardPage({ onOpenReportIssue, canInstall, onInstall
             </div>
             <div className="pm-b">
               <p className="hint">
-                Select a locality to focus your Locality Complaint Desk, Escalation Box, and Area Statistics, or view all covered localities.
+                Your Locality Complaint Desk, Escalation Box, statistics and broadcasts cover your assigned area: the boundary you draw below, or your primary locality when no boundary is set. Choose a locality to narrow the view.
               </p>
-              <div className="seg wrap">
-                <button
-                  type="button"
-                  aria-pressed={localityScope === 'All'}
-                  onClick={() => {
-                    setLocalityScope('All');
-                    setShowAreaModal(false);
-                    showToast('Showing all localities.');
-                  }}
-                >
-                  All Localities ({complaints.length})
-                </button>
-                {LOCALITIES.map((loc) => (
-                  <button
-                    key={loc}
-                    type="button"
-                    aria-pressed={localityScope === loc}
-                    onClick={() => {
-                      setLocalityScope(loc);
-                      setShowAreaModal(false);
-                      showToast(`Area set to ${loc}.`);
-                    }}
-                  >
-                    {loc}
-                  </button>
-                ))}
-              </div>
+              <FilterRow
+                wrap
+                value={localityScope}
+                options={[
+                  ['All', role === 'authority' ? 'My assigned area' : 'All Localities'],
+                  ...(role === 'authority' ? permitted : LOCALITIES).map((l) => [l, l]),
+                ]}
+                onChange={(loc) => {
+                  setLocalityScope(loc);
+                  setShowAreaModal(false);
+                  showToast(loc === 'All' ? 'Showing your whole area.' : `Area set to ${loc}.`);
+                }}
+              />
               {role === 'authority' && approved && (
                 <>
                   <div className="ssh">Demarcate on map</div>

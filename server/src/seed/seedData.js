@@ -6,6 +6,7 @@ import { connectDB } from '../config/db.js';
 import User from '../models/User.js';
 import Complaint from '../models/Complaint.js';
 import Broadcast from '../models/Broadcast.js';
+import Notification from '../models/Notification.js';
 
 // Local development sample data only. It ERASES users, complaints and broadcasts.
 const seed = async () => {
@@ -23,6 +24,7 @@ const seed = async () => {
     User.deleteMany({}),
     Complaint.deleteMany({}),
     Broadcast.deleteMany({}),
+    Notification.deleteMany({}),
   ]);
 
   const [citizenAarav, citizenMeera, authPwd, authJal, ngoGreen, brandClean] = await User.create([

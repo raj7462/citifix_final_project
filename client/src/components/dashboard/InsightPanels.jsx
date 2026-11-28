@@ -1,25 +1,4 @@
 import React from 'react';
-import { dailyCounts } from './dashboardUtils';
-
-export function DailyTrend({ complaints }) {
-  const rows = dailyCounts(complaints);
-  const max = Math.max(1, ...rows.map((r) => r.count));
-  return (
-    <section className="box pad">
-      <h2>Complaints received per day</h2>
-      <p className="hint" style={{ marginBottom: '14px' }}>Last 14 days</p>
-      <div className="trend" role="img" aria-label={rows.map((r) => `${r.label}: ${r.count}`).join(', ')}>
-        {rows.map((r) => (
-          <div key={r.key} title={`${r.label}: ${r.count}`}>
-            <small>{r.count || ''}</small>
-            <i style={{ height: `${(r.count / max) * 100}%` }} />
-            <span>{r.label.slice(0, 2)}</span>
-          </div>
-        ))}
-      </div>
-    </section>
-  );
-}
 
 export function TopResolvers({ resolvers, userId }) {
   return (

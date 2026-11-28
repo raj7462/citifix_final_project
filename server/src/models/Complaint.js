@@ -27,6 +27,51 @@ const threadEntrySchema = new mongoose.Schema(
   { _id: true }
 );
 
+// The single account currently responsible for the complaint.
+const ownerSchema = new mongoose.Schema(
+  {
+    user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    name: { type: String, required: true },
+    role: { type: String, enum: ['authority', 'volunteer'], required: true },
+    kind: { type: String, enum: ['Authority', 'Volunteer', 'NGO', 'Brand'], required: true },
+    department: { type: String, default: '' },
+    acceptedAt: { type: Date, required: true },
+  },
+  { _id: false }
+);
+
+// Append-only history. Entries are only ever added with $push and can never be edited.
+const frozen = (type, extra = {}) => ({ type, immutable: true, ...extra });
+const auditSchema = new mongoose.Schema(
+  {
+    type: frozen(String, { required: true }),
+    message: frozen(String, { required: true }),
+    actor: frozen(mongoose.Schema.Types.ObjectId, { ref: 'User', default: null }),
+    actorName: frozen(String, { default: 'System' }),
+    actorRole: frozen(String, { default: 'system' }),
+    actorKind: frozen(String, { default: '' }),
+    at: frozen(Date, { default: Date.now }),
+  },
+  { _id: true }
+);
+
+const resolutionSchema = new mongoose.Schema(
+  {
+    by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    name: { type: String, default: '' },
+    role: { type: String, default: '' },
+    kind: { type: String, default: '' },
+    notes: { type: String, default: '' },
+    photoUrl: { type: String, default: '' },
+    submittedAt: { type: Date, default: Date.now },
+    outcome: { type: String, enum: ['pending', 'accepted', 'auto_closed', 'rejected'], default: 'pending' },
+    decidedAt: { type: Date, default: null },
+    feedback: { type: String, default: '' },
+    rating: { type: Number, default: null },
+  },
+  { _id: true }
+);
+
 const complaintSchema = new mongoose.Schema(
   {
     title: {
@@ -198,6 +243,10 @@ const complaintSchema = new mongoose.Schema(
       },
     ],
     thread: [threadEntrySchema],
+    owner: { type: ownerSchema, default: null },
+    audit: [auditSchema],
+    resolutions: [resolutionSchema],
+    escalationReason: { type: String, enum: ['', 'timeout', 'rejected', 'manual'], default: '' },
   },
   { timestamps: true, optimisticConcurrency: true }
 );
@@ -209,5 +258,32 @@ complaintSchema.index(
 complaintSchema.index({ createdAt: -1 });
 complaintSchema.index({ status: 1, escalationDeadline: 1 });
 complaintSchema.index({ title: 'text', description: 'text', tags: 'text', locality: 'text' });
+
+complaintSchema.index({ 'owner.user': 1 });
+complaintSchema.index({ updatedAt: -1 });
+complaintSchema.index({ isEscalated: 1, higherAuthorityDeadline: 1 });
+
+const HISTORY_ERROR = 'Complaint history is append-only and cannot be changed.';
+const touchesAudit = (key) => key === 'audit' || key.startsWith('audit.');
+
+complaintSchema.pre(['updateOne', 'updateMany', 'findOneAndUpdate', 'replaceOne', 'findOneAndReplace'], function guardHistory(next) {
+  const update = this.getUpdate() || {};
+  if (Array.isArray(update)) return next(new Error(HISTORY_ERROR));
+  for (const [op, body] of Object.entries(update)) {
+    if (!op.startsWith('$')) {
+      if (touchesAudit(op)) return next(new Error(HISTORY_ERROR));
+    } else if (op !== '$push' && Object.keys(body || {}).some(touchesAudit)) {
+      return next(new Error(HISTORY_ERROR));
+    } else if (op === '$push' && Object.entries(body || {}).some(([k, v]) => touchesAudit(k) && (k !== 'audit' || v?.$position !== undefined || v?.$slice !== undefined || v?.$sort !== undefined))) {
+      return next(new Error(HISTORY_ERROR));
+    }
+  }
+  next();
+});
+
+complaintSchema.pre('save', function guardHistoryOnSave(next) {
+  if (!this.isNew && this.modifiedPaths().some(touchesAudit)) return next(new Error(HISTORY_ERROR));
+  next();
+});
 
 export default mongoose.model('Complaint', complaintSchema);

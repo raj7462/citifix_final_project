@@ -14,6 +14,7 @@ import analyticsRoutes from './routes/analyticsRoutes.js';
 import portalIssueRoutes from './routes/portalIssueRoutes.js';
 import userRoutes from './routes/userRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
+import liveRoutes from './routes/liveRoutes.js';
 import { notFound, errorHandler, asyncHandler } from './middleware/errorHandler.js';
 import { sanitize } from './middleware/sanitize.js';
 import { limiter } from './middleware/limits.js';
@@ -83,6 +84,7 @@ export const createApp = () => {
   app.use('/api/portal-issues', portalIssueRoutes);
   app.use('/api/users', userRoutes);
   app.use('/api/admin', adminRoutes);
+  app.use('/api', liveRoutes);
 
   app.use(notFound);
   app.use(errorHandler);

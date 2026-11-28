@@ -593,16 +593,16 @@ export default function LandingPage({ onOpenRegister, onOpenReportIssue }) {
               </span>
               <h3>Volunteers, NGOs and brands</h3>
               <p style={{ color: 'var(--muted)' }}>
-                Take part in community service. You see only escalated complaints, the ones that have stalled, so your effort goes where it is needed most. Verified credentials are required.
+                Take part in community service. You can accept open complaints and the ones that have stalled in the Escalation Box. Only one responder can hold a complaint at a time. Verified credentials are required.
               </p>
               <div className="tags">
                 <span className="tag o">Community service</span>
-                <span className="tag o">Escalated complaints only</span>
+                <span className="tag o">One owner per complaint</span>
               </div>
             </div>
           </div>
           <p className="note">
-            <strong>Note:</strong> volunteers, NGOs and brands see only escalated complaints, so their effort goes where a complaint has stalled.
+            <strong>Note:</strong> whoever accepts a complaint, an authority or a volunteer, NGO or brand, is the only one who can submit its resolution.
           </p>
         </div>
       </section>

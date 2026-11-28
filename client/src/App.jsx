@@ -17,6 +17,7 @@ const AdminOverviewPage = lazy(() => import('./pages/admin/AdminOverviewPage'));
 const AdminApprovalsPage = lazy(() => import('./pages/admin/AdminApprovalsPage'));
 const AdminAccountsPage = lazy(() => import('./pages/admin/AdminAccountsPage'));
 const AdminReportsPage = lazy(() => import('./pages/admin/AdminReportsPage'));
+const PrivacyPage = lazy(() => import('./pages/PrivacyPage'));
 
 function AppShell() {
   const location = useLocation();
@@ -71,6 +72,7 @@ function AppShell() {
               />
             }
           />
+          <Route path="/privacy" element={<PrivacyPage onOpenReportIssue={() => setShowReportIssue(true)} />} />
           <Route
             path="/admin/login"
             element={

@@ -1,4 +1,6 @@
 import { env } from '../config/env.js';
+import { complaintCode as formatCode } from './code.js';
+import { buildHistory } from './serialize.js';
 
 const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
 
@@ -29,14 +31,6 @@ const escapeHtml = (str = '') =>
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-
-const formatCode = (c) => {
-  const loc = String(c.locality || 'CF').replace(/[^a-zA-Z0-9]/g, '').slice(0, 3).toUpperCase();
-  const d = new Date(c.createdAt || Date.now());
-  const ym = `${String(d.getFullYear()).slice(-2)}${String(d.getMonth() + 1).padStart(2, '0')}`;
-  const tail = String(c._id || '0000').slice(-4).toUpperCase();
-  return `CMP-${loc}-${ym}-${tail}`;
-};
 
 const formatDate = (val) => {
   if (!val) return 'N/A';
@@ -139,7 +133,13 @@ export const sendHigherAuthorityEscalationEmail = async ({
     ? `https://www.google.com/maps?q=${complaint.coordinates.lat},${complaint.coordinates.lng}`
     : '';
 
-  const threadRows = (complaint.thread || [])
+  // Audit history plus conversation, in time order.
+  const record = typeof complaint.toObject === 'function' ? complaint.toObject() : complaint;
+  const timeline = [
+    ...buildHistory(record).map((e) => ({ authorName: e.actorName, authorRole: e.actorKind || e.actorRole, message: e.message, createdAt: e.at })),
+    ...(record.thread || []).filter((t) => t.authorRole !== 'system'),
+  ].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  const threadRows = timeline
     .map(
       (entry) => `
       <tr>

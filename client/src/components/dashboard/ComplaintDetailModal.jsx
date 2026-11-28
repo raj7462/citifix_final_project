@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import api, { resolveMediaUrl, errorText } from '../../services/api';
 import { compressImage } from '../../services/images';
 import DashIcon from './DashboardIcons';
@@ -10,6 +10,11 @@ import {
   getTimerInfo,
   getUiState,
   isCreatorOf,
+  isOwner,
+  canAccept,
+  canActOn,
+  ownerLine,
+  isOpenForWork,
 } from './dashboardUtils';
 
 const QUICK_REJECTIONS = [
@@ -23,11 +28,16 @@ export default function ComplaintDetailModal({
   complaint,
   user,
   nowMs,
+  focusSection,
   onClose,
   onUpdated,
   onToast,
 }) {
   const [noteText, setNoteText] = useState('');
+  const [threadText, setThreadText] = useState('');
+  const [threadPhoto, setThreadPhoto] = useState(null);
+  const threadRef = useRef(null);
+  const historyRef = useRef(null);
   const [afterPhoto, setAfterPhoto] = useState(null);
   const [afterPreview, setAfterPreview] = useState('');
   const [ratingStars, setRatingStars] = useState(5);
@@ -36,21 +46,39 @@ export default function ComplaintDetailModal({
   const [busy, setBusy] = useState(false);
   const [zoomSrc, setZoomSrc] = useState('');
 
+  const complaintId = complaint?._id;
+  // "Thread" and "History" on a tile open the complaint at that section.
+  useEffect(() => {
+    const target = focusSection === 'thread' ? threadRef.current : focusSection === 'history' ? historyRef.current : null;
+    target?.scrollIntoView({ block: 'start' });
+  }, [complaintId, focusSection]);
+
   if (!complaint) return null;
 
-  const ui = getUiState(complaint);
+  const ui = getUiState(complaint, user?.role);
   const timer = getTimerInfo(complaint, nowMs);
   const code = formatComplaintCode(complaint);
   const isCreator = isCreatorOf(complaint, user);
   const uid = String(user?.id || user?._id || '');
   const hasSupported = (complaint.supporters || []).some((s) => String(s?._id || s) === uid);
 
-  const reachedStep = ui.key === 'closed' ? 4 : ui.key === 'resolved' ? 3 : 2;
+  const reachedStep = ui.key === 'fully_resolved' ? 4 : ui.key === 'resolved' ? 3 : 2;
 
   const canMember = user?.approvalStatus !== 'pending' && user?.approvalStatus !== 'rejected';
-  const ownDepartment = user?.role === 'authority' && complaint.routedDepartment === user.authorityDepartment;
   const involved = isCreator || hasSupported;
-  const openStatus = !['verified', 'fix_submitted'].includes(complaint.status);
+  const openStatus = isOpenForWork(complaint);
+  const responder = user?.role === 'authority' || user?.role === 'volunteer';
+  const citizenView = !responder;
+  const holder = isOwner(complaint, user);
+  const accepted = ownerLine(complaint);
+  const mayAct = canActOn(complaint, user);
+  const mayAccept = canAccept(complaint, user);
+  const mayDecline = user?.role === 'authority' && openStatus && mayAct && (holder || !complaint.owner?.user);
+  const mayPost =
+    canMember &&
+    complaint.status !== 'verified' &&
+    (user?.role === 'citizen' || user?.role === 'admin' || holder ||
+      (user?.role === 'authority' && mayAct) || (user?.role === 'volunteer' && complaint.isEscalated));
   const timerOver = (d) => d && new Date(d).getTime() <= nowMs;
   const canEscalate = openStatus && !complaint.isEscalated && (user?.role === 'admin' || (involved && timerOver(complaint.escalationDeadline)));
   const canForward =
@@ -94,24 +122,37 @@ export default function ComplaintDetailModal({
     }
   };
 
-  const handlePostThread = async (customMessage) => {
-    const msg = (customMessage || noteText).trim();
+  const handlePostThread = async () => {
+    const msg = threadText.trim();
     if (!msg) return;
     setBusy(true);
     try {
       const fd = new FormData();
       fd.append('message', msg);
-      if (afterPhoto && !customMessage) fd.append('photo', afterPhoto.blob, afterPhoto.name);
+      if (threadPhoto) fd.append('photo', threadPhoto.blob, threadPhoto.name);
       const res = await api.post(`/complaints/${complaint._id}/thread`, fd);
-      setNoteText('');
-      if (!customMessage) {
-        setAfterPhoto(null);
-        setAfterPreview('');
-      }
+      setThreadText('');
+      setThreadPhoto(null);
       onUpdated(res.data.complaint);
-      onToast('Update logged in complaint thread.');
+      onToast('Message added to the complaint thread.');
     } catch (err) {
-      onToast(err.response?.data?.message || 'Could not post update.');
+      onToast(errorText(err, 'Could not post your message.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAccept = async () => {
+    setBusy(true);
+    try {
+      const res = await api.post(`/complaints/${complaint._id}/accept`, { message: noteText.trim() });
+      setNoteText('');
+      onUpdated(res.data.complaint);
+      onToast('Accepted. Only you can submit its resolution.');
+    } catch (err) {
+      onToast(errorText(err, 'Could not accept the complaint.'));
+      // Someone else may have accepted it first: show the latest state.
+      api.get(`/complaints/${complaint._id}`).then((res) => onUpdated(res.data.complaint)).catch(() => {});
     } finally {
       setBusy(false);
     }
@@ -126,7 +167,7 @@ export default function ComplaintDetailModal({
       });
       setNoteText('');
       onUpdated(res.data.complaint);
-      onToast(`Complaint marked ${decision}.`);
+      onToast('Complaint declined. The reason is recorded in its history.');
     } catch (err) {
       onToast(err.response?.data?.message || 'Could not record decision.');
     } finally {
@@ -236,7 +277,7 @@ export default function ComplaintDetailModal({
               borderRadius: '18px',
               background: complaint.isEscalated ? 'var(--brass-soft)' : 'var(--green-soft)',
               borderLeft: `6px solid ${
-                ui.key === 'closed'
+                ui.key === 'fully_resolved'
                   ? 'var(--ok)'
                   : complaint.isEscalated
                   ? 'var(--brass-2)'
@@ -249,7 +290,7 @@ export default function ComplaintDetailModal({
                 Current Desk
               </small>
               <div style={{ fontFamily: 'var(--display)', fontSize: '20px', fontWeight: 600, color: 'var(--green)' }}>
-                {ui.key === 'closed'
+                {ui.key === 'fully_resolved'
                   ? 'Closed (Resolved)'
                   : complaint.isEscalated
                   ? 'Escalation Box'
@@ -259,12 +300,26 @@ export default function ComplaintDetailModal({
             <div className="ctags" style={{ alignItems: 'center' }}>
               <span className="chip">{complaint.category}</span>
               <span className={`badge ${ui.badgeClass}`}>{ui.label}</span>
-              {complaint.resolvedByName && (
+              {ui.tags.map((t) => (
+                <span key={t.key} className={`badge ${t.badgeClass}`}>{t.label}</span>
+              ))}
+              {!accepted && complaint.resolvedByName && (
                 <span className="badge b-help">
                   <DashIcon name="shield" /> {complaint.resolvedByName}
                 </span>
               )}
             </div>
+          </div>
+
+          <div className={`owner-line big ${complaint.owner?.role || 'none'}`}>
+            <DashIcon name={accepted ? 'shield' : 'clock'} />
+            <span>
+              {accepted
+                ? `${accepted}${holder ? ' (you)' : ''}${complaint.owner.acceptedAt ? ` · ${formatExactTime(complaint.owner.acceptedAt)}` : ''}`
+                : complaint.status === 'verified'
+                ? complaint.resolvedByName ? `Resolved by ${complaint.resolvedByName}` : 'Closed'
+                : 'Not yet accepted by any authority or volunteer'}
+            </span>
           </div>
 
           <section style={{ display: 'grid', gap: '12px' }}>
@@ -306,8 +361,8 @@ export default function ComplaintDetailModal({
                 <strong>{complaint.routedDepartment}</strong>
               </div>
               <div>
-                <small>Supporters</small>
-                <strong>▲ {complaint.supporters?.length || 1} affected</strong>
+                <small>Residents affected</small>
+                <strong>{citizenView ? '▲ ' : ''}{complaint.supporters?.length || 1} affected</strong>
               </div>
             </div>
             <p>{complaint.description}</p>
@@ -337,14 +392,16 @@ export default function ComplaintDetailModal({
             )}
 
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
-              <button
-                type="button"
-                className={`btn small ${hasSupported ? 'accept' : ''}`}
-                disabled={busy || isCreator || !canMember}
-                onClick={handleToggleSupport}
-              >
-                ▲ Affected too ({complaint.supporters?.length || 1})
-              </button>
+              {citizenView && (
+                <button
+                  type="button"
+                  className={`btn small ${hasSupported ? 'accept' : ''}`}
+                  disabled={busy || isCreator || !canMember}
+                  onClick={handleToggleSupport}
+                >
+                  ▲ Affected too ({complaint.supporters?.length || 1})
+                </button>
+              )}
               {canEscalate && (
                 <button type="button" className="btn small reject" disabled={busy} onClick={handleEscalate}>
                   <DashIcon name="alert" /> Trigger Escalation
@@ -425,135 +482,73 @@ export default function ComplaintDetailModal({
             </div>
           </section>
 
-          {user?.role === 'authority' && openStatus && !(ownDepartment && canMember) && (
-            <p className="hint">
-              <DashIcon name="lock" />{' '}
-              {canMember
-                ? `Routed to ${complaint.routedDepartment}. Only that department can act on it.`
-                : 'Your account is awaiting administrator approval.'}
-            </p>
-          )}
-
-          {ownDepartment && canMember && openStatus && (
+          {responder && openStatus && (
             <section style={{ display: 'grid', gap: '10px' }}>
-              <div className="ssh">Authority action</div>
-              <div className="work-box">
-                <div className="ctags">
-                  <span className="badge b-neutral">
-                    <DashIcon name="lock" /> {user.authorityDepartment || complaint.routedDepartment}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="btn small primary"
-                    disabled={busy}
-                    onClick={() => handleAuthorityDecision('accepted')}
-                  >
-                    <DashIcon name="check" /> Accept Complaint
-                  </button>
-                  <button
-                    type="button"
-                    className="btn small reject"
-                    disabled={busy}
-                    onClick={() => handleAuthorityDecision('rejected')}
-                  >
-                    Reject Complaint
-                  </button>
-                </div>
-                <label style={{ fontWeight: 700, fontSize: '14px', color: 'var(--green)' }}>
-                  Resolution Photo Proof &amp; Field Notes
-                </label>
-                <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={handlePhotoPick} />
-                {afterPreview && (
-                  <img
-                    src={afterPreview}
-                    alt="Selected resolution proof"
-                    style={{ maxHeight: '140px', borderRadius: '12px', objectFit: 'cover' }}
+              <div className="ssh">{user.role === 'authority' ? 'Authority' : user.volunteerType || 'Volunteer'} action</div>
+              {!mayAct && !holder ? (
+                <p className="hint">
+                  <DashIcon name="lock" />{' '}
+                  {!canMember
+                    ? 'Your account is awaiting administrator approval.'
+                    : `Routed to ${complaint.routedDepartment} in ${complaint.locality}. Only that department, within its assigned area, can act on it.`}
+                </p>
+              ) : holder ? (
+                <div className="work-box">
+                  <label style={{ fontWeight: 700, fontSize: '14px', color: 'var(--green)' }} htmlFor="resolution-photo">
+                    Resolution Photo Proof &amp; Field Notes
+                  </label>
+                  <input id="resolution-photo" type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={handlePhotoPick} />
+                  {afterPreview && (
+                    <img
+                      src={afterPreview}
+                      alt="Selected resolution proof"
+                      style={{ maxHeight: '140px', borderRadius: '12px', objectFit: 'cover' }}
+                    />
+                  )}
+                  <textarea
+                    rows={3}
+                    value={noteText}
+                    onChange={(e) => setNoteText(e.target.value)}
+                    placeholder={user.role === 'authority' ? 'Resolution summary, or the reason if you decline...' : 'Describe the repair completed...'}
                   />
-                )}
-                <textarea
-                  rows={3}
-                  value={noteText}
-                  onChange={(e) => setNoteText(e.target.value)}
-                  placeholder="Enter field work details, progress note, or resolution summary..."
-                />
-                <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="btn small"
-                    disabled={busy || !noteText.trim()}
-                    onClick={() => handlePostThread()}
-                  >
-                    Post Progress Note
-                  </button>
-                  <button
-                    type="button"
-                    className="btn small accept"
-                    disabled={busy}
-                    onClick={handleSubmitResolution}
-                  >
-                    <DashIcon name="check" /> Submit Resolution &amp; Start 24h Review
-                  </button>
+                  <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                    {mayDecline && (
+                      <button type="button" className="btn small reject" disabled={busy} onClick={() => handleAuthorityDecision('rejected')}>
+                        Decline Complaint
+                      </button>
+                    )}
+                    <button type="button" className="btn small accept" disabled={busy} onClick={handleSubmitResolution}>
+                      <DashIcon name="check" /> Submit Resolution &amp; Start 24h Review
+                    </button>
+                  </div>
                 </div>
-              </div>
-            </section>
-          )}
-
-          {user?.role === 'volunteer' && canMember && complaint.isEscalated && openStatus && (
-            <section style={{ display: 'grid', gap: '10px' }}>
-              <div className="ssh">{user.volunteerType || 'Volunteer'} action</div>
-              <div className="work-box">
-                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="btn small primary"
-                    disabled={busy}
-                    onClick={() =>
-                      handlePostThread(
-                        `${user.organizationName || user.username} (${user.volunteerType || 'Volunteer'}) accepted this escalated complaint and began field work.`
-                      )
-                    }
-                  >
-                    <DashIcon name="check" /> I’ll take this on
-                  </button>
+              ) : mayAccept ? (
+                <div className="work-box">
+                  <p className="hint">Accept this complaint to take ownership. Accepting does not reset its timer, and only you will be able to submit the resolution.</p>
+                  {user.role === 'authority' && (
+                    <textarea
+                      rows={2}
+                      value={noteText}
+                      onChange={(e) => setNoteText(e.target.value)}
+                      placeholder="Optional response to the resident (or the reason if you decline)..."
+                    />
+                  )}
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <button type="button" className="btn small primary" disabled={busy} onClick={handleAccept}>
+                      <DashIcon name="check" /> {user.role === 'volunteer' ? 'I’ll take this on' : 'Accept Complaint'}
+                    </button>
+                    {mayDecline && (
+                      <button type="button" className="btn small reject" disabled={busy} onClick={() => handleAuthorityDecision('rejected')}>
+                        Decline Complaint
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <label style={{ fontWeight: 700, fontSize: '14px', color: 'var(--green)' }}>
-                  After Photo Proof &amp; Fix Summary
-                </label>
-                <input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onChange={handlePhotoPick} />
-                {afterPreview && (
-                  <img
-                    src={afterPreview}
-                    alt="Selected proof"
-                    style={{ maxHeight: '140px', borderRadius: '12px', objectFit: 'cover' }}
-                  />
-                )}
-                <textarea
-                  rows={3}
-                  value={noteText}
-                  onChange={(e) => setNoteText(e.target.value)}
-                  placeholder="Describe the repair completed or post an update for the citizen..."
-                />
-                <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="btn small"
-                    disabled={busy || !noteText.trim()}
-                    onClick={() => handlePostThread()}
-                  >
-                    Post Progress Note
-                  </button>
-                  <button
-                    type="button"
-                    className="btn small accept"
-                    disabled={busy}
-                    onClick={handleSubmitResolution}
-                  >
-                    <DashIcon name="check" /> Submit Resolution &amp; Start 24h Review
-                  </button>
-                </div>
-              </div>
+              ) : (
+                <p className="hint">
+                  <DashIcon name="lock" /> {accepted}. Only the owner can submit its resolution.
+                </p>
+              )}
             </section>
           )}
 
@@ -658,11 +653,35 @@ export default function ComplaintDetailModal({
             </section>
           )}
 
-          {['fix_submitted', 'verified'].includes(complaint.status) && (
+          {(complaint.resolutions?.length > 0 || ['fix_submitted', 'verified'].includes(complaint.status)) && (
             <section style={{ display: 'grid', gap: '10px' }}>
-              <div className="ssh">Did the fix work?</div>
+              <div className="ssh">Resolution record</div>
               {complaint.autoClosed && <p className="hint">Closed automatically after the 24-hour review window.</p>}
-              {complaint.status === 'verified' && complaint.afterPhotos?.length > 0 && (
+              {(complaint.resolutions || []).map((r, idx) => (
+                <div className="res-entry" key={r._id || idx}>
+                  <div className="ctags">
+                    <strong>{r.name}</strong>
+                    <span className="badge b-soft">{r.kind || r.role}</span>
+                    <span className={`badge ${{ pending: 'b-review', accepted: 'b-ok', auto_closed: 'b-neutral', rejected: 'b-bad' }[r.outcome]}`}>
+                      {{ pending: 'Awaiting feedback', accepted: 'Accepted by citizen', auto_closed: 'Closed automatically', rejected: 'Rejected by citizen' }[r.outcome]}
+                    </span>
+                  </div>
+                  <span className="time-stamp">
+                    Submitted {formatExactTime(r.submittedAt)}{r.decidedAt ? ` · Decided ${formatExactTime(r.decidedAt)}` : ''}
+                  </span>
+                  {r.notes && <p>{r.notes}</p>}
+                  {r.feedback && <p><b>Citizen feedback:</b> {r.feedback}</p>}
+                  {r.photoUrl && (
+                    <div className="thumbs">
+                      <button type="button" className="thumb" onClick={() => setZoomSrc(resolveMediaUrl(r.photoUrl))}>
+                        <img src={resolveMediaUrl(r.photoUrl)} alt={`Resolution proof ${idx + 1}`} loading="lazy" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+              {/* Records saved before resolution history existed only have the after photos. */}
+              {!complaint.resolutions?.length && complaint.status === 'verified' && complaint.afterPhotos?.length > 0 && (
                 <div className="thumbs">
                   {complaint.afterPhotos.map((ph, idx) => (
                     <button key={ph._id || idx} type="button" className="thumb" onClick={() => setZoomSrc(resolveMediaUrl(ph.url))}>
@@ -671,30 +690,25 @@ export default function ComplaintDetailModal({
                   ))}
                 </div>
               )}
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                <button type="button" className={`btn small ${votes.mine === true ? 'accept' : ''}`} aria-pressed={votes.mine === true} disabled={busy || !canMember} onClick={() => handleVote(true)}>
-                  ▲ Worked {votes.works}
-                </button>
-                <button type="button" className={`btn small ${votes.mine === false ? 'reject' : ''}`} aria-pressed={votes.mine === false} disabled={busy || !canMember} onClick={() => handleVote(false)}>
-                  ▼ Not fixed {votes.notWorks}
-                </button>
-              </div>
+              {citizenView && ['fix_submitted', 'verified'].includes(complaint.status) && (
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <span className="hint">Did the fix work?</span>
+                  <button type="button" className={`btn small ${votes.mine === true ? 'accept' : ''}`} aria-pressed={votes.mine === true} disabled={busy || !canMember} onClick={() => handleVote(true)}>
+                    ▲ Worked {votes.works}
+                  </button>
+                  <button type="button" className={`btn small ${votes.mine === false ? 'reject' : ''}`} aria-pressed={votes.mine === false} disabled={busy || !canMember} onClick={() => handleVote(false)}>
+                    ▼ Not fixed {votes.notWorks}
+                  </button>
+                </div>
+              )}
             </section>
           )}
 
-          <section style={{ display: 'grid', gap: '12px' }}>
-            <div className="ssh">Complaint thread · {complaint.thread?.length || 0} entries</div>
+          <section ref={threadRef} style={{ display: 'grid', gap: '12px' }}>
+            <div className="ssh">Complaint thread · {complaint.thread?.length || 0} messages</div>
+            {!complaint.thread?.length && <p className="hint">No messages yet.</p>}
             <ol className="thread-list">
               {(complaint.thread || []).map((entry, idx) => {
-                if (entry.authorRole === 'system') {
-                  return (
-                    <li key={entry._id || idx} className="sys-ev">
-                      <span>
-                        {entry.message} · {formatExactTime(entry.createdAt)}
-                      </span>
-                    </li>
-                  );
-                }
                 const cls =
                   entry.authorRole === 'authority'
                     ? 'official'
@@ -713,7 +727,7 @@ export default function ComplaintDetailModal({
                     <div className="bubble">
                       <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                         <strong style={{ color: 'var(--green)' }}>{entry.authorName}</strong>
-                        <span className="badge b-soft">{entry.authorRole}</span>
+                        <span className="badge b-soft">{{ citizen: 'Citizen', authority: 'Authority', volunteer: 'Volunteer' }[entry.authorRole] || 'Administrator'}</span>
                       </div>
                       <span className="time-stamp">{formatExactTime(entry.createdAt)}</span>
                       <p style={{ marginTop: '4px' }}>{entry.message}</p>
@@ -734,30 +748,57 @@ export default function ComplaintDetailModal({
               })}
             </ol>
 
-            {user?.role === 'citizen' && complaint.status !== 'verified' && (
-              <div style={{ display: 'flex', gap: '8px' }}>
+            {mayPost ? (
+              <form className="thread-form" onSubmit={(e) => { e.preventDefault(); handlePostThread(); }}>
                 <input
                   type="text"
-                  value={noteText}
-                  onChange={(e) => setNoteText(e.target.value)}
-                  placeholder="Add an update or supporting report to this thread..."
-                  style={{
-                    flex: 1,
-                    border: '1px solid var(--line)',
-                    borderRadius: '999px',
-                    padding: '8px 14px',
-                  }}
+                  value={threadText}
+                  maxLength={1000}
+                  onChange={(e) => setThreadText(e.target.value)}
+                  placeholder="Add a message to this thread..."
+                  aria-label="Thread message"
                 />
-                <button
-                  type="button"
-                  className="btn small primary"
-                  disabled={busy || !noteText.trim()}
-                  onClick={() => handlePostThread()}
-                >
-                  Add Update
+                <label className="btn small">
+                  <DashIcon name="camera" /> {threadPhoto ? 'Photo added' : 'Photo'}
+                  <input
+                    type="file"
+                    hidden
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (file) setThreadPhoto(await compressImage(file));
+                    }}
+                  />
+                </label>
+                <button type="submit" className="btn small primary" disabled={busy || !threadText.trim()}>
+                  Send
                 </button>
-              </div>
+              </form>
+            ) : (
+              <p className="hint">
+                <DashIcon name="lock" />{' '}
+                {complaint.status === 'verified' ? 'This complaint is closed.' : 'Only the complainant side, the owner, the responsible authority, or (once escalated) volunteers can post here.'}
+              </p>
             )}
+          </section>
+
+          <section ref={historyRef} style={{ display: 'grid', gap: '12px' }}>
+            <div className="ssh">Audit / history log · {complaint.history?.length || 0} events</div>
+            <ol className="history-list">
+              {(complaint.history || []).map((h, idx) => (
+                <li key={h._id || idx} data-type={h.type}>
+                  <strong>{h.message}</strong>
+                  <span className="time-stamp">
+                    {formatExactTime(h.at)}
+                    {h.actorName ? ` · ${h.actorName}` : ''}
+                    {h.actorRole && h.actorRole !== 'system' ? ` (${h.actorKind || h.actorRole})` : ''}
+                  </span>
+                </li>
+              ))}
+            </ol>
+            <p className="hint">
+              <DashIcon name="lock" /> This log is recorded by the server and cannot be edited.
+            </p>
           </section>
         </div>
       </div>

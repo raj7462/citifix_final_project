@@ -43,29 +43,118 @@ export function formatComplaintCode(c) {
   return `CMP-${locPrefix}-${ym}-${tail}`;
 }
 
-export function getUiState(c) {
-  if (c.status === 'verified') return { key: 'closed', label: 'Resolved', badgeClass: 'b-ok' };
-  if (c.status === 'fix_submitted') return { key: 'resolved', label: 'Citizen Review', badgeClass: 'b-prog' };
-  if (c.forwardedToHigherAuthority) {
-    return { key: 'urgent', label: 'Urgent Higher Authority', badgeClass: 'b-urgent' };
-  }
-  const haOverdue = c.higherAuthorityDeadline && new Date(c.higherAuthorityDeadline).getTime() <= Date.now();
-  if (c.isEscalated && haOverdue) {
-    return { key: 'urgent', label: 'Urgent Higher Authority', badgeClass: 'b-urgent' };
-  }
-  if (c.status === 'reopened' || c.status === 'rejected') {
-    return { key: 'rejected', label: 'Rejected Resolution', badgeClass: 'b-bad' };
-  }
-  if (c.isEscalated) return { key: 'pending', label: 'Pending', badgeClass: 'b-pend' };
-  if (c.status === 'accepted' || c.status === 'in_progress') {
-    return { key: 'open', label: 'In Progress', badgeClass: 'b-prog' };
-  }
-  return { key: 'open', label: 'Open', badgeClass: 'b-open' };
+/** Status and tags come from the server (`complaint.lifecycle`), so every dashboard agrees. */
+export const STAGES = {
+  open: { label: 'Open', badgeClass: 'b-open' },
+  in_progress: { label: 'In Progress', badgeClass: 'b-prog' },
+  resolved: { label: 'Resolved', badgeClass: 'b-review' },
+  rejected: { label: 'Rejected', badgeClass: 'b-bad' },
+  urgent_higher: { label: 'Urgent Higher Authority', badgeClass: 'b-urgent' },
+  fully_resolved: { label: 'Fully Resolved', badgeClass: 'b-ok' },
+};
+
+export const TAGS = {
+  pending: { label: 'Pending', badgeClass: 'b-pend' },
+  urgent: { label: 'Urgent', badgeClass: 'b-soon' },
+  authority_accepted: { label: 'Authority Accepted', badgeClass: 'b-acc' },
+  volunteer_accepted: { label: 'Volunteer Accepted', badgeClass: 'b-help' },
+};
+
+/** Fallback for a copy saved on the device before the server sent lifecycle data. */
+const lifecycleOf = (c) =>
+  c.lifecycle || {
+    stage: c.status === 'verified' ? 'fully_resolved'
+      : c.status === 'fix_submitted' ? 'resolved'
+      : c.forwardedToHigherAuthority ? 'urgent_higher'
+      : c.status === 'reopened' ? 'rejected'
+      : ['accepted', 'in_progress'].includes(c.status) ? 'in_progress' : 'open',
+    inBox: Boolean(c.isEscalated) && c.status !== 'verified',
+    tags: [],
+  };
+
+export function getUiState(c, role) {
+  const life = lifecycleOf(c);
+  const stage = STAGES[life.stage] || STAGES.open;
+  // Responders see the Escalation Box wording for a citizen rejection.
+  const label = life.stage === 'rejected' && role && role !== 'citizen' ? 'Rejected Resolution' : stage.label;
+  const tags = (life.tags || []).filter((t) => TAGS[t]).map((t) => ({ key: t, ...TAGS[t] }));
+  if (life.declined) tags.push({ key: 'declined', label: 'Declined by Authority', badgeClass: 'b-neutral' });
+  if (life.autoClosed) tags.push({ key: 'auto', label: 'Closed automatically', badgeClass: 'b-neutral' });
+  return { key: life.stage, label, badgeClass: stage.badgeClass, tags, inBox: life.inBox };
+}
+
+export const matchesFilter = (c, key) => {
+  if (key === 'all') return true;
+  const ui = getUiState(c);
+  return ui.key === key || ui.tags.some((t) => t.key === key);
+};
+
+export const idOf = (value) => String(value?._id || value || '');
+export const isOwner = (c, user) => Boolean(c?.owner?.user && user && idOf(c.owner.user) === String(user.id));
+
+/** Mirrors the server rule; the server always makes the final decision. */
+export function inAuthorityArea(c, user) {
+  const polygon = user?.serviceArea?.length >= 3 ? user.serviceArea : null;
+  if (polygon && c.coordinates?.lat != null && c.coordinates?.lng != null) return insidePolygon(c.coordinates, polygon);
+  const here = String(c.locality || '').trim().toLowerCase();
+  return (user?.permittedLocalities || [user?.primaryLocality]).some((l) => String(l || '').trim().toLowerCase() === here);
+}
+
+export const isOpenForWork = (c) => !['verified', 'fix_submitted'].includes(c.status);
+
+export function canActOn(c, user) {
+  if (!user || ['pending', 'rejected'].includes(user.approvalStatus)) return false;
+  if (user.role === 'authority') return c.routedDepartment === user.authorityDepartment && inAuthorityArea(c, user);
+  return user.role === 'volunteer';
+}
+
+export const canAccept = (c, user) => isOpenForWork(c) && !c.owner?.user && canActOn(c, user);
+
+export const ownerLine = (c) =>
+  c.owner?.name
+    ? `Accepted by ${c.owner.name} · ${c.owner.role === 'authority' ? 'Authority' : `Volunteer${c.owner.kind && c.owner.kind !== 'Volunteer' ? ` (${c.owner.kind})` : ''}`}`
+    : '';
+
+export const RESOLUTION_CATEGORIES = [
+  ['accepted', 'Accepted', 'Accepted, resolution not yet submitted'],
+  ['resolved', 'Resolved', 'Submitted, awaiting citizen feedback'],
+  ['rejected', 'Rejected', 'Resolution rejected by the citizen'],
+  ['fully_resolved', 'Fully Resolved', 'Resolution accepted'],
+  ['urgent_higher', 'Urgent Higher Authority', 'Timer expired, forwarded'],
+];
+
+/** Which Resolution Dashboard category a complaint is in for this responder (or '' for none). */
+export function resolutionCategory(c, user) {
+  const uid = String(user?.id || '');
+  const mine = (c.resolutions || []).filter((r) => idOf(r.by) === uid);
+  const last = mine[mine.length - 1];
+  const submitted = idOf(c.resolvedBy) === uid;
+  const held = isOwner(c, user) || mine.length > 0 || submitted ||
+    (c.history || []).some((h) => h.type === 'accepted' && idOf(h.actor) === uid);
+  if (c.status === 'verified') return submitted || (last && last.outcome !== 'rejected') ? 'fully_resolved' : '';
+  if (c.status === 'fix_submitted') return submitted ? 'resolved' : '';
+  if (c.forwardedToHigherAuthority) return held || (user.role === 'authority' && canActOn(c, user)) ? 'urgent_higher' : '';
+  if (isOwner(c, user)) return 'accepted';
+  return last?.outcome === 'rejected' ? 'rejected' : '';
+}
+
+/** The timestamps worth showing on a tile, oldest first. */
+export function milestones(c) {
+  const last = (type) => [...(c.history || [])].reverse().find((h) => h.type === type)?.at;
+  const resolution = c.resolutions?.[c.resolutions.length - 1];
+  return [
+    ['Accepted', c.owner?.acceptedAt],
+    ['Escalated', c.isEscalated ? c.escalatedAt : null],
+    ['Resolution sent', resolution?.submittedAt || (c.status === 'fix_submitted' ? last('resolution_submitted') : null)],
+    ['Rejected', resolution?.outcome === 'rejected' ? resolution.decidedAt : null],
+    ['Forwarded', c.forwardedToHigherAuthority ? c.forwardedAt : null],
+    ['Closed', c.status === 'verified' ? c.verifiedAt : null],
+  ].filter(([, at]) => at);
 }
 
 export function getTimerInfo(c, nowMs) {
   const st = getUiState(c);
-  if (st.key === 'closed') {
+  if (st.key === 'fully_resolved') {
     return {
       tone: 'done',
       title: c.autoClosed ? 'Closed · review window ended' : 'Closed · accepted',
@@ -99,7 +188,7 @@ export function getTimerInfo(c, nowMs) {
     if (left <= 0) {
       return {
         tone: 'overdue',
-        title: 'Urgent Higher Authority · Forwarding',
+        title: 'Escalation timer ended · Forwarding',
         detail: `Escalation window ended ${formatExactTime(haDeadline)}`,
         live: false,
       };
@@ -117,14 +206,14 @@ export function getTimerInfo(c, nowMs) {
   if (left <= 0) {
     return {
       tone: 'overdue',
-      title: 'SLA Timer Expired · Moving to Escalation Box',
+      title: 'Resolution time ended · Moving to Escalation Box',
       detail: formatExactTime(deadline),
       live: false,
     };
   }
   return {
     tone: 'run',
-    label: 'Resolve in · Primary SLA limit',
+    label: 'Resolution due in · 72h limit',
     clockText: formatClock(left),
     live: true,
   };
@@ -146,11 +235,29 @@ export function isParticipantOf(c, user) {
   return supported || inThread;
 }
 
-export function buildNotifications(complaints, user) {
-  const out = [];
-  complaints.forEach((c) => {
+const SERVER_ALERTS = {
+  desk_warning: { cat: 'escalation', icon: 'clock' },
+  box_warning: { cat: 'escalation', icon: 'alert' },
+  resolution_rejected: { cat: 'resolution', icon: 'alert' },
+  thread_message: { cat: 'mention', icon: 'people' },
+};
+
+export function buildNotifications(complaints, user, serverAlerts = []) {
+  const out = serverAlerts.map((n) => ({
+    key: n.key,
+    complaintId: n.complaint,
+    ...SERVER_ALERTS[n.type],
+    title: n.title,
+    text: n.text,
+    time: n.createdAt,
+  }));
+  const alerted = new Set(serverAlerts.filter((n) => n.type === 'thread_message').map((n) => n.complaint));
+  // Authorities receive only the targeted alerts created by the server.
+  (user.role === 'authority' ? [] : complaints).forEach((c) => {
     const code = formatComplaintCode(c);
     if (user.role === 'citizen' && !isParticipantOf(c, user)) return;
+    // Volunteers hear about escalated complaints and ones they are involved in.
+    if (user.role === 'volunteer' && !c.isEscalated && !isOwner(c, user) && !isParticipantOf(c, user) && idOf(c.resolvedBy) !== String(user.id)) return;
 
     if (c.forwardedToHigherAuthority) {
       out.push({
@@ -193,13 +300,13 @@ export function buildNotifications(complaints, user) {
         complaintId: c._id,
         cat: 'resolution',
         icon: 'check',
-        title: `Verified & Closed · ${code}`,
-        text: `${c.title} was confirmed fixed.`,
+        title: `Fully Resolved · ${code}`,
+        text: `${c.title} was closed as fixed.`,
         time: c.verifiedAt || c.updatedAt,
       });
     }
     const lastEntry = c.thread?.[c.thread.length - 1];
-    if (lastEntry && lastEntry.authorRole !== 'system' && String(lastEntry.author || '') !== String(user.id)) {
+    if (!alerted.has(c._id) && lastEntry && lastEntry.authorRole !== 'system' && String(lastEntry.author || '') !== String(user.id)) {
       out.push({
         key: `${c._id}-thread-${c.thread.length}`,
         complaintId: c._id,
@@ -240,6 +347,7 @@ export function downloadCsvReport(filename, complaints, title) {
       'Forwarded to Higher Authority',
       'Higher Authority Email',
       'Supporters',
+      'Accepted By',
       'Resolved By',
       'Registered',
     ],
@@ -254,6 +362,7 @@ export function downloadCsvReport(filename, complaints, title) {
       c.forwardedToHigherAuthority ? `Yes (${formatExactTime(c.forwardedAt)})` : 'No',
       c.forwardedToEmail || '',
       c.supporters?.length || 1,
+      ownerLine(c).replace('Accepted by ', ''),
       c.resolvedByName || '',
       formatExactTime(c.createdAt),
     ]),
@@ -287,22 +396,4 @@ export function insidePolygon(point, polygon) {
     }
   }
   return inside;
-}
-
-/** Complaint counts for each of the last `days` days, oldest first. */
-export function dailyCounts(complaints, days = 14) {
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  start.setDate(start.getDate() - (days - 1));
-  const rows = Array.from({ length: days }, (_, i) => {
-    const d = new Date(start);
-    d.setDate(start.getDate() + i);
-    return { key: d.toDateString(), label: d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' }), count: 0 };
-  });
-  const byKey = new Map(rows.map((r) => [r.key, r]));
-  complaints.forEach((c) => {
-    const row = byKey.get(new Date(c.createdAt).toDateString());
-    if (row) row.count += 1;
-  });
-  return rows;
 }
